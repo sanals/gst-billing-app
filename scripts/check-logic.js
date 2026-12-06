@@ -131,6 +131,47 @@ const receipt = (id, n) => ({ id, receiptNumber: String(n), receiptPrefix: 'REC'
   check('0% GST line', zeroGst.cgstAmount === 0 && zeroGst.totalAmount === 100 && zeroGst.rotPercent === 0);
   check('validateDiscount rejects NaN', calc.validateDiscount('flat', NaN, 100).valid === false);
 
+  // ---------- printed lines add up to the totals (to the paisa) ----------
+  const paise = (x) => Math.round(x * 100);
+  const sumP = (lines, f) => lines.reduce((s, l) => s + paise(l[f]), 0);
+  const addsUp = (res) => {
+    const t = res.totals, L = res.items;
+    return sumP(L, 'taxableAfterDiscount') === paise(t.subtotalAfterDiscount)
+      && sumP(L, 'taxableAmount') === paise(t.subtotal)
+      && paise(t.subtotal) - paise(t.discountAmount) === paise(t.subtotalAfterDiscount)
+      && sumP(L, 'cgstAmount') === paise(t.totalCGST)
+      && sumP(L, 'sgstAmount') === paise(t.totalSGST)
+      && sumP(L, 'totalAmount') === paise(t.totalBeforeRoundOff)
+      && paise(t.totalBeforeRoundOff) + paise(t.roundOff) === paise(t.grandTotal)
+      && L.every((l) => l.taxableAfterDiscount >= 0 && l.taxableAfterDiscount <= l.taxableAmount);
+  };
+  const one = calc.calculateInvoice({ items: [line(product('d', { basePrice: 1000 }), 1)], discountType: 'percent', discountValue: 10 });
+  check('10% off Rs 1000 at 18%: line prints CGST 81, total CGST 81', one.items[0].cgstAmount === 81 && one.totals.totalCGST === 81 && one.items[0].totalAmount === 1062, JSON.stringify(one.items[0]));
+  const three = [line(product('x', { basePrice: 33.33 }), 3), line(product('y', { gstRate: 5, basePrice: 12.5 }), 7), line(product('w', { gstRate: 12, basePrice: 0.99 }), 1)];
+  for (const [type, value] of [['flat', 10.01], ['percent', 7.5], ['flat', 0.01], ['percent', 100], ['none', 0]]) {
+    const res = calc.calculateInvoice({ items: three, discountType: type, discountValue: value });
+    check(`three lines, ${type} ${value}: columns add up to the totals`, addsUp(res), JSON.stringify(res.totals));
+  }
+  const plain = calc.calculateInvoice({ items: three });
+  check('no discount: printed lines equal the line calculation', plain.items.every((l, i) => l.cgstAmount === three[i].cgstAmount && l.totalAmount === three[i].totalAmount && l.taxableAfterDiscount === three[i].taxableAmount));
+  // Old maths rounded the summed tax: 10.03 at 18% twice printed 0.90 + 0.90 but a total of 1.81.
+  const half = calc.calculateInvoice({ items: [line(product('h', { basePrice: 10.03 }), 1), line(product('k', { basePrice: 10.03 }), 1)], enableRoundOff: false });
+  check('total CGST is the sum of the printed line CGST (0.90 + 0.90 = 1.80)', half.totals.totalCGST === 1.8 && half.items[0].cgstAmount === 0.9, JSON.stringify(half.totals));
+  check('1.005 rupees rounds to 1.01, not 1.00', calc.calculateLineItem(product('r', { gstRate: 0 }), 1, 1.005).taxableAmount === 1.01);
+  let seed = 7;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  let random = 0;
+  for (let n = 0; n < 500; n++) {
+    const rates = [0, 0.25, 3, 5, 12, 18, 28];
+    const ls = Array.from({ length: 1 + Math.floor(rnd() * 6) }, (_, i) =>
+      line(product('q' + i, { gstRate: rates[Math.floor(rnd() * rates.length)] }), Math.round(rnd() * 50000) / 1000, Math.round(rnd() * 5000000) / 10000));
+    const type = ['none', 'flat', 'percent'][Math.floor(rnd() * 3)];
+    const value = type === 'flat' ? Math.round(rnd() * 200000) / 100 : Math.round(rnd() * 10000) / 100;
+    const res = calc.calculateInvoice({ items: ls, discountType: type, discountValue: value, enableRoundOff: rnd() < 0.8 });
+    if (addsUp(res) && Math.abs(res.totals.roundOff) <= 0.5) random++;
+  }
+  check('500 random invoices: every one adds up to the paisa', random === 500, `${random} of 500`);
+
   // ---------- products: a failed read must never wipe the list ----------
   reset();
   await StorageService.addProduct(product('1')); await StorageService.addProduct(product('2'));
@@ -172,6 +213,27 @@ const receipt = (id, n) => ({ id, receiptNumber: String(n), receiptPrefix: 'REC'
   check('isOutOfStock(null/NaN/undefined) is true, no crash', [null, NaN, undefined].every((x) => StockService.isOutOfStock(x)));
   await Promise.all(Array.from({ length: 10 }, () => StockService.deductStockForInvoice([line(s, 0.5)])));
   check('10 deductions at once all count (9.7 - 5 = 4.7)', (await StockService.getProductStock('s')) === 4.7, String(await StockService.getProductStock('s')));
+
+  // ---------- which quantity leaves stock: Actual on new invoices, Billed on old ones ----------
+  reset();
+  await StorageService.saveProducts([product('s', { stock: 20 })]);
+  const twoQty = (actual, billed) => ({ ...line(s, billed), actualQuantity: actual });
+  check('Actual 12, Billed 8.5 takes out 12', StockService.quantityToTakeOut(twoQty(12, 8.5)) === 12);
+  check('no Actual typed: Billed 5 is taken out', StockService.quantityToTakeOut(twoQty(0, 5)) === 5);
+  const fresh = StockService.withStockQuantities([twoQty(12, 8.5)]);
+  check('new invoice line records 12 as its stock quantity', fresh[0].stockQuantity === 12);
+  r = await StockService.validateStockForInvoice(StockService.withStockQuantities([twoQty(25, 1)]));
+  check('Actual 25 of stock 20 is refused although Billed is 1', r.valid === false, r.message);
+  await StockService.deductStockForInvoice(fresh);
+  check('new invoice: stock 20 - Actual 12 = 8', (await StockService.getProductStock('s')) === 8);
+  await StockService.restoreStockForInvoice(fresh);
+  check('deleting it gives back 12 (20 again)', (await StockService.getProductStock('s')) === 20);
+  const oldLine = twoQty(12, 8.5); // saved by an older version: no stockQuantity
+  await StockService.deductStockForInvoice([oldLine]);
+  await StockService.restoreStockForInvoice([oldLine]);
+  check('old invoice: delete gives back what it took (Billed), stock 20 again', (await StockService.getProductStock('s')) === 20);
+  await StockService.restoreStockForInvoice([oldLine]);
+  check('old invoice restore gives back Billed 8.5, not Actual 12', (await StockService.getProductStock('s')) === 28.5, String(await StockService.getProductStock('s')));
 
   // ---------- numbering ----------
   reset();

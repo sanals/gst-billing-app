@@ -21,14 +21,27 @@ const stockOf = (product: Product): number => {
 };
 
 /**
- * Total billed quantity per product. If the same product is on two lines the
+ * The quantity a line takes out of stock: the one recorded on it, or for lines of
+ * invoices saved by older versions (no stockQuantity) the billed quantity, which is
+ * what those versions took out. So a delete always gives back what was taken.
+ */
+const stockQuantityOf = (item: InvoiceItem): number => {
+  const recorded = Number(item?.stockQuantity);
+  if (item?.stockQuantity !== undefined && item?.stockQuantity !== null && Number.isFinite(recorded)) {
+    return recorded;
+  }
+  return Number(item?.billedQuantity);
+};
+
+/**
+ * Total stock quantity per product. If the same product is on two lines the
  * quantities are added, so the check and the deduction see the true total.
  */
 const quantityByProduct = (items: InvoiceItem[]): Map<string, number> => {
   const totals = new Map<string, number>();
   for (const item of items || []) {
     const id = item?.product?.id;
-    const qty = Number(item?.billedQuantity);
+    const qty = stockQuantityOf(item);
     if (!id || !Number.isFinite(qty) || qty <= 0) continue;
     totals.set(id, round3((totals.get(id) || 0) + qty));
   }
@@ -36,6 +49,22 @@ const quantityByProduct = (items: InvoiceItem[]): Map<string, number> => {
 };
 
 export class StockService {
+  /**
+   * The quantity a line of a new invoice will take out of stock: the Actual
+   * quantity (what is handed over), or the Billed quantity when no Actual was typed.
+   */
+  static quantityToTakeOut(item: InvoiceItem): number {
+    const actual = Number(item?.actualQuantity);
+    if (Number.isFinite(actual) && actual > 0) return actual;
+    const billed = Number(item?.billedQuantity);
+    return Number.isFinite(billed) && billed > 0 ? billed : 0;
+  }
+
+  /** Records on each line of a new invoice the quantity it takes out of stock. */
+  static withStockQuantities(items: InvoiceItem[]): InvoiceItem[] {
+    return (items || []).map((item) => ({ ...item, stockQuantity: StockService.quantityToTakeOut(item) }));
+  }
+
   /**
    * Validates if there's enough stock for invoice items
    */
@@ -88,7 +117,7 @@ export class StockService {
   }
 
   /**
-   * Adds `sign` x billed quantity to the stock of every product on the invoice,
+   * Adds `sign` x stock quantity to the stock of every product on the invoice,
    * as one locked read-modify-write of the product list.
    */
   private static async adjustStock(items: InvoiceItem[], sign: 1 | -1): Promise<void> {

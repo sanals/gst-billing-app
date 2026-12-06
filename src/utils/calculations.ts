@@ -7,6 +7,22 @@ const safeNumber = (value: unknown): number => {
   return Number.isFinite(n) && n > 0 ? n : 0;
 };
 
+/*
+ * All money is worked out in whole paise (integers) and turned back into rupees
+ * only at the end, so every printed figure is exact to the paisa and the totals
+ * are always the sum of the printed lines.
+ */
+
+/** Rounds half up, ignoring float noise such as 100.49999999999999 for 100.5. */
+const roundClean = (value: number): number => Math.round(parseFloat(value.toPrecision(12)));
+
+/** Rupees to whole paise (1.005 -> 101). */
+const toPaise = (rupees: unknown): number => roundClean(safeNumber(rupees) * 100);
+
+/** CGST (= SGST) in paise on a taxable amount in paise: half of the GST rate. */
+const halfTaxPaise = (taxablePaise: number, gstRate: number): number =>
+  roundClean((taxablePaise * gstRate) / 200);
+
 export const calculateLineItem = (
   product: Product,
   billedQuantity: number,
@@ -15,18 +31,16 @@ export const calculateLineItem = (
   billedQuantity = safeNumber(billedQuantity);
   unitPrice = safeNumber(unitPrice);
   const gstRate = safeNumber(product.gstRate);
-  const taxableAmount = billedQuantity * unitPrice;
-  const cgstAmount = (taxableAmount * gstRate) / 2 / 100;
-  const sgstAmount = (taxableAmount * gstRate) / 2 / 100;
-  const totalAmount = taxableAmount + cgstAmount + sgstAmount;
+  const taxable = toPaise(billedQuantity * unitPrice);
+  const half = halfTaxPaise(taxable, gstRate);
 
   return {
     billedQuantity,
     unitPrice,
-    taxableAmount: parseFloat(taxableAmount.toFixed(2)),
-    cgstAmount: parseFloat(cgstAmount.toFixed(2)),
-    sgstAmount: parseFloat(sgstAmount.toFixed(2)),
-    totalAmount: parseFloat(totalAmount.toFixed(2)),
+    taxableAmount: taxable / 100,
+    cgstAmount: half / 100,
+    sgstAmount: half / 100,
+    totalAmount: (taxable + 2 * half) / 100,
     rotPercent: gstRate, // Rate of Tax for display
   };
 };
@@ -38,80 +52,104 @@ export interface InvoiceTotalsParams {
   enableRoundOff?: boolean;
 }
 
-export const calculateInvoiceTotals = ({
+export interface InvoiceTotals {
+  subtotal: number;
+  discountAmount: number;
+  subtotalAfterDiscount: number;
+  totalCGST: number;
+  totalSGST: number;
+  totalTax: number;
+  totalBeforeRoundOff: number;
+  roundOff: number;
+  grandTotal: number;
+}
+
+/**
+ * Works out a new invoice: the lines as they are printed and the totals.
+ *
+ * The discount is shared out over the lines in proportion to their taxable
+ * amounts (to the paisa, the shares add up to the discount exactly). Each line's
+ * CGST, SGST and Amount are worked out on its amount after discount, and the
+ * totals are the sums of those printed line figures, so the columns always add
+ * up to the totals. Without a discount the lines equal calculateLineItem's.
+ *
+ * Returned items carry the after-discount figures in cgstAmount, sgstAmount and
+ * totalAmount, plus taxableAfterDiscount; taxableAmount stays qty x rate.
+ */
+export const calculateInvoice = ({
   items,
   discountType = 'none',
   discountValue = 0,
   enableRoundOff = true,
-}: InvoiceTotalsParams) => {
-  // Step 1: Calculate subtotal (before discount)
-  const subtotal = items.reduce((sum, item) => sum + safeNumber(item.taxableAmount), 0);
+}: InvoiceTotalsParams): { totals: InvoiceTotals; items: InvoiceItem[] } => {
+  // Subtotal (before discount)
+  const taxable = items.map((item) => toPaise(item.taxableAmount));
+  const subtotal = taxable.reduce((sum, t) => sum + t, 0);
 
-  // Step 2: Calculate discount amount (a blank, negative or non-numeric discount is no discount)
+  // Discount (a blank, negative or non-numeric discount is no discount), never above the subtotal
   discountValue = safeNumber(discountValue);
-  if (discountType === 'percent') {
-    discountValue = Math.min(discountValue, 100);
-  }
-  let discountAmount = 0;
+  let discount = 0;
   if (discountType === 'flat') {
-    discountAmount = discountValue;
+    discount = toPaise(discountValue);
   } else if (discountType === 'percent') {
-    discountAmount = (subtotal * discountValue) / 100;
+    discount = roundClean((subtotal * Math.min(discountValue, 100)) / 100);
+  }
+  discount = Math.min(discount, subtotal);
+
+  // Share the discount over the lines: whole paise by proportion, then the
+  // paise left over go one each to the lines with the largest remainders.
+  const exact = taxable.map((t) => (subtotal > 0 ? (discount * t) / subtotal : 0));
+  const shares = exact.map((x) => Math.floor(parseFloat(x.toPrecision(12))));
+  let left = discount - shares.reduce((sum, s) => sum + s, 0);
+  const byRemainder = exact
+    .map((x, i) => ({ i, rest: x - shares[i] }))
+    .sort((a, b) => b.rest - a.rest || a.i - b.i);
+  for (let k = 0; left > 0 && byRemainder.length > 0; k = (k + 1) % byRemainder.length) {
+    shares[byRemainder[k].i] += 1;
+    left -= 1;
   }
 
-  // Ensure discount doesn't exceed subtotal
-  discountAmount = Math.min(discountAmount, subtotal);
-
-  // Step 3: Calculate subtotal after discount
-  const subtotalAfterDiscount = subtotal - discountAmount;
-
-  // Step 4: Calculate taxes on discounted amount
-  // We need to recalculate taxes proportionally
-  const discountRatio = subtotal > 0 ? subtotalAfterDiscount / subtotal : 1;
-
-  let totalCGST = 0;
-  let totalSGST = 0;
-
-  items.forEach((item) => {
-    // Calculate discounted taxable amount for this item
-    const discountedTaxableAmount = safeNumber(item.taxableAmount) * discountRatio;
-
-    // Calculate CGST and SGST on discounted amount
-    const gstRate = safeNumber(item.rotPercent ?? item.product?.gstRate);
-    const itemCGST = (discountedTaxableAmount * gstRate) / 2 / 100;
-    const itemSGST = (discountedTaxableAmount * gstRate) / 2 / 100;
-
-    totalCGST += itemCGST;
-    totalSGST += itemSGST;
+  // Each line's tax on its amount after discount
+  let halfTaxTotal = 0;
+  const lines = items.map((item, i) => {
+    const after = taxable[i] - shares[i];
+    const half = halfTaxPaise(after, safeNumber(item.rotPercent ?? item.product?.gstRate));
+    halfTaxTotal += half;
+    return {
+      ...item,
+      taxableAfterDiscount: after / 100,
+      cgstAmount: half / 100,
+      sgstAmount: half / 100,
+      totalAmount: (after + 2 * half) / 100,
+    };
   });
 
-  const totalTax = totalCGST + totalSGST;
-
-  // Step 5: Calculate total before round off
-  const totalBeforeRoundOff = subtotalAfterDiscount + totalTax;
-
-  // Step 6: Calculate round off
-  let roundOff = 0;
-  if (enableRoundOff) {
-    const rounded = Math.round(totalBeforeRoundOff);
-    roundOff = rounded - totalBeforeRoundOff;
-  }
-
-  // Step 7: Calculate grand total
-  const grandTotal = totalBeforeRoundOff + roundOff;
+  const subtotalAfterDiscount = subtotal - discount;
+  const totalBeforeRoundOff = subtotalAfterDiscount + 2 * halfTaxTotal;
+  // Round to the nearest rupee, 50 paise and up rounds up (amounts are never negative)
+  const grandTotal = enableRoundOff
+    ? Math.floor((totalBeforeRoundOff + 50) / 100) * 100
+    : totalBeforeRoundOff;
 
   return {
-    subtotal: parseFloat(subtotal.toFixed(2)),
-    discountAmount: parseFloat(discountAmount.toFixed(2)),
-    subtotalAfterDiscount: parseFloat(subtotalAfterDiscount.toFixed(2)),
-    totalCGST: parseFloat(totalCGST.toFixed(2)),
-    totalSGST: parseFloat(totalSGST.toFixed(2)),
-    totalTax: parseFloat(totalTax.toFixed(2)),
-    totalBeforeRoundOff: parseFloat(totalBeforeRoundOff.toFixed(2)),
-    roundOff: parseFloat(roundOff.toFixed(2)),
-    grandTotal: parseFloat(grandTotal.toFixed(2)),
+    totals: {
+      subtotal: subtotal / 100,
+      discountAmount: discount / 100,
+      subtotalAfterDiscount: subtotalAfterDiscount / 100,
+      totalCGST: halfTaxTotal / 100,
+      totalSGST: halfTaxTotal / 100,
+      totalTax: (2 * halfTaxTotal) / 100,
+      totalBeforeRoundOff: totalBeforeRoundOff / 100,
+      roundOff: (grandTotal - totalBeforeRoundOff) / 100,
+      grandTotal: grandTotal / 100,
+    },
+    items: lines,
   };
 };
+
+/** The totals of calculateInvoice alone. */
+export const calculateInvoiceTotals = (params: InvoiceTotalsParams): InvoiceTotals =>
+  calculateInvoice(params).totals;
 
 // Helper function to format discount display
 export const formatDiscount = (type: 'none' | 'flat' | 'percent', value: number): string => {

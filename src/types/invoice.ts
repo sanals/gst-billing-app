@@ -11,6 +11,17 @@ export interface InvoiceItem {
   sgstAmount: number;
   totalAmount: number;
   rotPercent: number; // Rate of Tax (GST percentage) for display
+  /**
+   * Set on lines of invoices saved by newer app versions: taxableAmount after this
+   * line's share of the invoice discount. On those lines cgstAmount, sgstAmount and
+   * totalAmount are after the discount too. Older invoices printed them before it.
+   */
+  taxableAfterDiscount?: number;
+  /**
+   * The quantity this line took out of stock (Actual, or Billed when no Actual was
+   * typed). Missing on invoices saved by older versions, which took out billedQuantity.
+   */
+  stockQuantity?: number;
 }
 
 export interface Invoice {

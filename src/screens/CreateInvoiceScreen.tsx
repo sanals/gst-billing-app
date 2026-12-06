@@ -23,7 +23,7 @@ import { CompanySettingsService } from '../services/CompanySettingsService';
 import { InvoiceCounterService } from '../services/InvoiceCounterService';
 import { OutletService } from '../services/OutletService';
 import { Outlet } from '../types/outlet';
-import { calculateLineItem, calculateInvoiceTotals, validateDiscount } from '../utils/calculations';
+import { calculateLineItem, calculateInvoice, calculateInvoiceTotals, validateDiscount } from '../utils/calculations';
 import { StockService } from '../services/StockService';
 import { InvoiceStorageService } from '../services/InvoiceStorageService';
 import { parseAmount, parseAmountOr, sanitizeDecimalText } from '../utils/numberInput';
@@ -293,8 +293,10 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
       if (!goOn) return;
     }
 
-    // Validate stock availability
-    const stockValidation = await StockService.validateStockForInvoice(invoiceItems);
+    // Validate stock availability (the Actual quantity leaves stock; Billed when no Actual is typed)
+    const stockValidation = await StockService.validateStockForInvoice(
+      StockService.withStockQuantities(invoiceItems)
+    );
     if (!stockValidation.valid) {
       Alert.alert(
         'Insufficient Stock',
@@ -321,8 +323,8 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
       return;
     }
 
-    // Calculate totals with discount
-    const totals = calculateInvoiceTotals({
+    // Lines after discount and totals with discount
+    const calculation = calculateInvoice({
       items: invoiceItems,
       discountType,
       discountValue: discountVal,
@@ -381,10 +383,11 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
         customerGSTNo: selectedOutlet.gstNo || undefined,
         state: companySettings?.state || 'Kerala',
         stateCode: companySettings?.stateCode || '32',
-        items: invoiceItems,
+        // Lines carry their after-discount figures and the quantity they take out of stock
+        items: StockService.withStockQuantities(calculation.items),
         discountType,
         discountValue: discountVal,
-        ...totals,
+        ...calculation.totals,
         createdAt: now.toISOString(),
       },
       isManualNumber, // Pass flag to preview screen
@@ -394,12 +397,17 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
     // the invoice must not silently switch to the automatic number.
   };
 
-  const totals = calculateInvoiceTotals({
+  const calculation = calculateInvoice({
     items: invoiceItems,
     discountType,
     discountValue: discountType === 'none' ? 0 : parseAmountOr(discountValue, 0),
     enableRoundOff,
   });
+  const totals = calculation.totals;
+  const hasDiscount = totals.discountAmount > 0;
+  // Each line as it will be printed (after its share of the discount)
+  const printedLines = new Map(calculation.items.map((line) => [line.id, line]));
+  const printedLine = (item: InvoiceItem): InvoiceItem => printedLines.get(item.id) || item;
 
   return (
     <View style={styles.container}>
@@ -547,7 +555,7 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
                   }
                 ]}>
                   Available Stock: {liveStock(item) ?? 0} {item.product.unit}
-                  {item.billedQuantity > (liveStock(item) ?? 0) && (
+                  {StockService.quantityToTakeOut(item) > (liveStock(item) ?? 0) && (
                     <Text style={{ color: theme.error, fontWeight: '700' }}>
                       {' '}(Insufficient!)
                     </Text>
@@ -597,17 +605,23 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
                     <Text style={styles.calcLabel}>Taxable:</Text>
                     <Text style={styles.calcValue}>₹{(item.taxableAmount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
                   </View>
+                  {hasDiscount && (
+                    <View style={styles.calcRow}>
+                      <Text style={styles.calcLabel}>After discount:</Text>
+                      <Text style={styles.calcValue}>₹{(printedLine(item).taxableAfterDiscount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
+                    </View>
+                  )}
                   <View style={styles.calcRow}>
                     <Text style={styles.calcLabel}>CGST:</Text>
-                    <Text style={styles.calcValue}>₹{(item.cgstAmount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
+                    <Text style={styles.calcValue}>₹{(printedLine(item).cgstAmount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
                   </View>
                   <View style={styles.calcRow}>
                     <Text style={styles.calcLabel}>SGST:</Text>
-                    <Text style={styles.calcValue}>₹{(item.sgstAmount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
+                    <Text style={styles.calcValue}>₹{(printedLine(item).sgstAmount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
                   </View>
                   <View style={[styles.calcRow, styles.totalRow]}>
                     <Text style={[styles.calcLabel, styles.totalLabel]}>Total:</Text>
-                    <Text style={[styles.calcValue, styles.totalValue]}>₹{(item.totalAmount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
+                    <Text style={[styles.calcValue, styles.totalValue]}>₹{(printedLine(item).totalAmount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</Text>
                   </View>
                 </View>
               )}

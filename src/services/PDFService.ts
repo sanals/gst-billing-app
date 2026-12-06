@@ -394,6 +394,9 @@ export class PDFService {
               `).join('')}
             </tbody>
           </table>
+          ${invoice.discountAmount > 0 && (invoice.items || []).some((item) => item.taxableAfterDiscount !== undefined) ? `
+          <div style="font-size: 10px; color: #555; margin-top: 4px;">CGST, SGST and Amount on each line are after that line's share of the discount.</div>
+          ` : ''}
 
           <div class="totals-container">
             <div class="amount-words">
