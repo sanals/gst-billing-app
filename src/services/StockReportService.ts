@@ -1,6 +1,6 @@
 /**
- * Stock Report Service - builds the "Stock List" (item name + quantity in stock)
- * and turns it into a shareable PDF.
+ * Stock Report Service - builds the "Stock List" (item, base price, quantity in
+ * stock and stock value) and turns it into a shareable PDF.
  */
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
@@ -11,7 +11,11 @@ export interface StockRow {
   id: string;
   name: string;
   unit: string;
+  /** Base price of one unit, before GST (the product's basePrice) */
+  price: number;
   quantity: number;
+  /** price x quantity, rounded to paise */
+  value: number;
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -35,11 +39,16 @@ export class StockReportService {
     return products
       .map((p) => {
         const stock = Number(p.stock);
+        const price = Number(p.basePrice);
+        const quantity = Number.isFinite(stock) ? stock : 0;
+        const unitPrice = Number.isFinite(price) ? price : 0;
         return {
           id: p.id,
           name: (p.name || '').trim() || '(unnamed item)',
           unit: p.unit || '',
-          quantity: Number.isFinite(stock) ? stock : 0,
+          price: unitPrice,
+          quantity,
+          value: StockReportService.roundPaise(unitPrice * quantity),
         };
       })
       .sort((a, b) => StockReportService.compareNames(a.name, b.name));
@@ -71,6 +80,37 @@ export class StockReportService {
     return partsA.length - partsB.length;
   }
 
+  static roundPaise(amount: number): number {
+    if (!Number.isFinite(amount)) return 0;
+    return Math.round((amount + Number.EPSILON) * 100) / 100;
+  }
+
+  /**
+   * Value of everything in stock: the sum of the row values of items that have stock.
+   * Items at zero or below (sold beyond the recorded stock) add nothing.
+   */
+  static getTotalValue(rows: StockRow[]): number {
+    return StockReportService.roundPaise(
+      rows.reduce((sum, r) => (r.quantity > 0 ? sum + r.value : sum), 0)
+    );
+  }
+
+  /**
+   * 1234567.5 -> "12,34,567.50" (Indian digit grouping, always two decimals).
+   * Written by hand so it does not depend on the phone's Intl support.
+   */
+  static formatMoney(amount: number): string {
+    const value = StockReportService.roundPaise(amount);
+    const negative = value < 0;
+    const [whole, paise] = Math.abs(value).toFixed(2).split('.');
+    const lastThree = whole.slice(-3);
+    const rest = whole.slice(0, -3);
+    const grouped = rest
+      ? `${rest.replace(/\B(?=(\d{2})+(?!\d))/g, ',')},${lastThree}`
+      : lastThree;
+    return `${negative ? '-' : ''}${grouped}.${paise}`;
+  }
+
   /** 7 -> "7", 0.30000000000000004 -> "0.3", 12.5 -> "12.5" */
   static formatQuantity(quantity: number): string {
     if (!Number.isFinite(quantity)) return '0';
@@ -90,15 +130,17 @@ export class StockReportService {
 
   static buildStockListHtml(rows: StockRow[], companyName: string, generatedAt: Date): string {
     const outOfStock = rows.filter((r) => r.quantity <= 0).length;
+    const totalValue = StockReportService.getTotalValue(rows);
+    const money = StockReportService.formatMoney;
 
     const tableRows = rows
       .map(
-        (r, index) => `
+        (r) => `
           <tr>
-            <td class="num">${index + 1}</td>
             <td>${escapeHtml(r.name)}</td>
-            <td class="qty${r.quantity <= 0 ? ' zero' : ''}">${StockReportService.formatQuantity(r.quantity)}</td>
-            <td class="unit">${escapeHtml(r.unit)}</td>
+            <td class="amt">${money(r.price)}</td>
+            <td class="qty${r.quantity <= 0 ? ' zero' : ''}">${StockReportService.formatQuantity(r.quantity)}${r.unit ? ` <span class="unit">${escapeHtml(r.unit)}</span>` : ''}</td>
+            <td class="amt total${r.quantity <= 0 ? ' zero' : ''}">${money(r.value)}</td>
           </tr>`
       )
       .join('');
@@ -121,11 +163,14 @@ export class StockReportService {
             tr { page-break-inside: avoid; }
             th { background: #007AFF; color: #fff; padding: 8px; text-align: left; font-size: 13px; }
             td { padding: 7px 8px; border-bottom: 1px solid #e3e3e3; }
-            th.num, td.num { width: 36px; text-align: right; color: #777; }
-            th.qty, td.qty { width: 90px; text-align: right; font-weight: bold; }
-            th.num, th.qty { color: #fff; }
-            td.unit { width: 60px; color: #555; }
+            th.qty, td.qty { width: 100px; text-align: right; font-weight: bold; }
+            th.amt, td.amt { width: 110px; text-align: right; white-space: nowrap; }
+            td.total { font-weight: bold; }
+            th.qty, th.amt { color: #fff; }
+            td.qty .unit { font-weight: normal; color: #555; font-size: 12px; }
             td.zero { color: #d32f2f; }
+            .total-row { display: flex; justify-content: space-between; border-top: 2px solid #007AFF; padding: 8px; font-weight: bold; font-size: 14px; page-break-inside: avoid; }
+            .note { margin-top: 10px; font-size: 11px; color: #777; }
             .empty { text-align: center; color: #999; margin-top: 30px; }
           </style>
         </head>
@@ -143,15 +188,17 @@ export class StockReportService {
           <table>
             <thead>
               <tr>
-                <th class="num">#</th>
                 <th>Item</th>
-                <th class="qty">In stock</th>
-                <th>Unit</th>
+                <th class="amt">Price (&#8377;)</th>
+                <th class="qty">Qty in stock</th>
+                <th class="amt">Stock value (&#8377;)</th>
               </tr>
             </thead>
             <tbody>${tableRows}
             </tbody>
-          </table>`
+          </table>
+          <div class="total-row"><span>Total stock value</span><span>&#8377; ${money(totalValue)}</span></div>
+          <div class="note">Price is the base price of one unit, before GST. Stock value = Price &times; Qty in stock.${outOfStock > 0 ? ' Items with no stock add nothing to the total.' : ''}</div>`
         : '<p class="empty">No items in stock list.</p>'}
         </body>
       </html>`;

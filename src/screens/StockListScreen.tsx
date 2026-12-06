@@ -51,6 +51,8 @@ const StockListScreen = () => {
   }, [rows, searchQuery]);
 
   const outOfStockCount = rows.filter((r) => r.quantity <= 0).length;
+  // Always the whole stock, also while a search is narrowing the list.
+  const totalValue = useMemo(() => StockReportService.getTotalValue(rows), [rows]);
 
   const handleShare = async () => {
     if (sharingRef.current) return;
@@ -83,17 +85,27 @@ const StockListScreen = () => {
 
     return (
       <View style={styles.row}>
-        <View style={styles.rowLeft}>
+        <View style={styles.nameColumn}>
           <Text style={styles.itemName}>{item.name}</Text>
           {isOut && <Text style={[styles.tag, { color: theme.error }]}>Out of stock</Text>}
           {isLow && <Text style={[styles.tag, { color: theme.warning || '#FF9800' }]}>Low stock</Text>}
         </View>
-        <View style={styles.rowRight}>
-          <Text style={[styles.quantity, { color }]}>
+        <Text style={[styles.cell, styles.priceColumn]} numberOfLines={1} adjustsFontSizeToFit>
+          {StockReportService.formatMoney(item.price)}
+        </Text>
+        <View style={styles.qtyColumn}>
+          <Text style={[styles.quantity, { color }]} numberOfLines={1} adjustsFontSizeToFit>
             {StockReportService.formatQuantity(item.quantity)}
           </Text>
-          <Text style={styles.unit}>{item.unit}</Text>
+          {item.unit ? <Text style={styles.unit} numberOfLines={1}>{item.unit}</Text> : null}
         </View>
+        <Text
+          style={[styles.cell, styles.valueColumn, styles.value, isOut && { color: theme.error }]}
+          numberOfLines={1}
+          adjustsFontSizeToFit
+        >
+          {StockReportService.formatMoney(item.value)}
+        </Text>
       </View>
     );
   };
@@ -125,7 +137,16 @@ const StockListScreen = () => {
             {rows.length} {rows.length === 1 ? 'item' : 'items'}
             {outOfStockCount > 0 ? `  •  ${outOfStockCount} out of stock` : ''}
           </Text>
-          <Text style={styles.summaryHeading}>In stock</Text>
+          <Text style={styles.summaryText}>Prices before GST</Text>
+        </View>
+      )}
+
+      {rows.length > 0 && (
+        <View style={styles.headerRow}>
+          <Text style={[styles.headerText, styles.nameColumn]}>Item</Text>
+          <Text style={[styles.headerText, styles.priceColumn]}>Price (₹)</Text>
+          <Text style={[styles.headerText, styles.qtyColumn]}>Qty</Text>
+          <Text style={[styles.headerText, styles.valueColumn]}>Stock value (₹)</Text>
         </View>
       )}
 
@@ -143,6 +164,12 @@ const StockListScreen = () => {
       />
 
       <View style={styles.footer}>
+        {rows.length > 0 && (
+          <View style={styles.totalRow}>
+            <Text style={styles.totalLabel}>Total stock value</Text>
+            <Text style={styles.totalAmount}>₹ {StockReportService.formatMoney(totalValue)}</Text>
+          </View>
+        )}
         <TouchableOpacity
           style={[styles.shareButton, (isSharing || rows.length === 0) && styles.shareButtonDisabled]}
           onPress={handleShare}
@@ -206,35 +233,65 @@ const getStyles = (theme: any, bottomInset: number = 0) => StyleSheet.create({
     fontSize: 13,
     color: theme.text.secondary,
   },
-  summaryHeading: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: theme.text.secondary,
-  },
   listContent: {
     paddingBottom: 20,
   },
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    marginHorizontal: 10,
+    marginTop: 10,
+    paddingHorizontal: 10,
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: theme.border,
+  },
+  headerText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: theme.text.secondary,
+  },
+  // Column widths, shared by the header and every row so they line up.
+  nameColumn: {
+    flex: 1,
+    paddingRight: 6,
+  },
+  priceColumn: {
+    width: 70,
+    textAlign: 'right',
+  },
+  qtyColumn: {
+    width: 58,
+    alignItems: 'flex-end',
+    textAlign: 'right',
+  },
+  valueColumn: {
+    width: 92,
+    textAlign: 'right',
+  },
   row: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 14,
-    paddingHorizontal: 15,
-    marginHorizontal: 15,
-    marginTop: 10,
+    paddingVertical: 12,
+    paddingHorizontal: 10,
+    marginHorizontal: 10,
+    marginTop: 8,
     backgroundColor: theme.card.background,
     borderRadius: 8,
     borderWidth: 1,
     borderColor: theme.border,
   },
-  rowLeft: {
-    flex: 1,
-    paddingRight: 12,
-  },
   itemName: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '600',
     color: theme.text.primary,
+  },
+  cell: {
+    fontSize: 14,
+    color: theme.text.primary,
+  },
+  value: {
+    fontWeight: '700',
   },
   tag: {
     marginTop: 3,
@@ -242,18 +299,32 @@ const getStyles = (theme: any, bottomInset: number = 0) => StyleSheet.create({
     fontWeight: '600',
     fontStyle: 'italic',
   },
-  rowRight: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-  },
   quantity: {
-    fontSize: 20,
+    fontSize: 16,
     fontWeight: '700',
+    textAlign: 'right',
   },
   unit: {
-    marginLeft: 5,
-    fontSize: 13,
+    fontSize: 11,
     color: theme.text.secondary,
+    textAlign: 'right',
+  },
+  totalRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 5,
+    paddingBottom: 10,
+  },
+  totalLabel: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: theme.text.secondary,
+  },
+  totalAmount: {
+    fontSize: 18,
+    fontWeight: '700',
+    color: theme.text.primary,
   },
   emptyText: {
     textAlign: 'center',
