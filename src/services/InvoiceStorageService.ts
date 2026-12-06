@@ -1,81 +1,57 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Invoice } from '../types/invoice';
+import { RecordStore } from './SafeStore';
 
-const INVOICES_STORAGE_KEY = '@invoices';
+/**
+ * Invoice records. One storage row per invoice (see SafeStore.RecordStore), so saving
+ * an invoice can never overwrite the others. The old single list under '@invoices'
+ * is moved over automatically the first time this is used.
+ */
+const store = new RecordStore<Invoice>('@invoice:', '@invoices', 'Invoices');
 
 export class InvoiceStorageService {
     /**
-     * Save a new invoice
+     * Save an invoice. Saving the same invoice (same id) again replaces it, so a
+     * retry after a failed step never creates a second copy.
      */
     static async saveInvoice(invoice: Invoice): Promise<void> {
-        try {
-            const invoices = await this.getAllInvoices();
-            invoices.push(invoice);
-            await AsyncStorage.setItem(INVOICES_STORAGE_KEY, JSON.stringify(invoices));
-            console.log('Invoice saved:', invoice.fullInvoiceNumber);
-        } catch (error) {
-            console.error('Error saving invoice:', error);
-            throw error;
-        }
+        await store.put(invoice);
+        console.log('Invoice saved:', invoice.fullInvoiceNumber);
     }
 
     /**
-     * Get all invoices
+     * Get all invoices, oldest first.
+     * THROWS if storage cannot be read: callers must not treat a failure as "no invoices".
      */
     static async getAllInvoices(): Promise<Invoice[]> {
-        try {
-            const data = await AsyncStorage.getItem(INVOICES_STORAGE_KEY);
-            if (data) {
-                return JSON.parse(data);
-            }
-            return [];
-        } catch (error) {
-            console.error('Error getting invoices:', error);
-            return [];
-        }
+        return store.getAll();
     }
 
-    /**
-     * Get an invoice by ID
-     */
     static async getInvoiceById(id: string): Promise<Invoice | null> {
-        try {
-            const invoices = await this.getAllInvoices();
-            return invoices.find(i => i.id === id) || null;
-        } catch (error) {
-            console.error('Error getting invoice by ID:', error);
-            return null;
-        }
+        return store.getById(id);
     }
 
-    /**
-     * Delete an invoice by ID
-     */
+    /** Invoices that carry this full number (normally one; more only if a number was reused). */
+    static async findByFullNumber(fullInvoiceNumber: string): Promise<Invoice[]> {
+        const wanted = fullInvoiceNumber.trim().toLowerCase();
+        const invoices = await store.getAll();
+        return invoices.filter(i => String(i.fullInvoiceNumber || '').trim().toLowerCase() === wanted);
+    }
+
     static async deleteInvoice(id: string): Promise<void> {
-        try {
-            const invoices = await this.getAllInvoices();
-            const filtered = invoices.filter(i => i.id !== id);
-            await AsyncStorage.setItem(INVOICES_STORAGE_KEY, JSON.stringify(filtered));
-            console.log('Invoice deleted:', id);
-        } catch (error) {
-            console.error('Error deleting invoice:', error);
-            throw error;
-        }
+        await store.remove(id);
+        console.log('Invoice deleted:', id);
+    }
+
+    /** Adds invoices that are not on this phone yet (used when restoring a backup). */
+    static async addMissingInvoices(invoices: Invoice[]): Promise<number> {
+        return store.addMissing(invoices);
     }
 
     /**
-     * Get recent invoices (last N)
+     * Get recent invoices (last N), newest first
      */
     static async getRecentInvoices(count: number = 10): Promise<Invoice[]> {
-        try {
-            const invoices = await this.getAllInvoices();
-            // Sort by createdAt descending and take last N
-            return invoices
-                .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-                .slice(0, count);
-        } catch (error) {
-            console.error('Error getting recent invoices:', error);
-            return [];
-        }
+        const invoices = await store.getAll();
+        return invoices.reverse().slice(0, count);
     }
 }

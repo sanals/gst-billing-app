@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
     View,
     Text,
@@ -22,7 +22,54 @@ import { ReceiptCounterService } from '../services/ReceiptCounterService';
 import { ReceiptStorageService } from '../services/ReceiptStorageService';
 import { PDFService } from '../services/PDFService';
 import { numberToWords } from '../utils/numberToWords';
-import DateTimePicker from '@react-native-community/datetimepicker';
+import { parseAmount, parseAmountOr, roundToPaise } from '../utils/numberInput';
+import { useFocusEffect } from '@react-navigation/native';
+import { withLock } from '../services/SafeStore';
+import DateTimePicker, { DateTimePickerEvent } from '@react-native-community/datetimepicker';
+
+
+/** Receipt prefix as printed: trimmed, "REC" when blank (never a bare "-1"). */
+const getReceiptPrefix = (settings: CompanySettings | null): string =>
+    ReceiptCounterService.cleanPrefix(settings?.receiptPrefix);
+
+const PDF_TIMEOUT_MS = 15000;
+
+/**
+ * Prints the receipt. If printing runs past the time limit it counts as failed, and the
+ * PDF it may still produce later is thrown away so no stray file is left.
+ */
+const printReceipt = (receipt: Receipt, settings: CompanySettings): Promise<string> =>
+    new Promise((resolve, reject) => {
+        let timedOut = false;
+        const timer = setTimeout(() => {
+            timedOut = true;
+            reject(new Error('PDF generation timed out. Please try again.'));
+        }, PDF_TIMEOUT_MS);
+        PDFService.generateReceiptPDF(receipt, settings).then(
+            (path) => {
+                clearTimeout(timer);
+                if (timedOut) {
+                    PDFService.deletePDF(path).catch(() => undefined);
+                } else {
+                    resolve(path);
+                }
+            },
+            (error) => {
+                clearTimeout(timer);
+                if (!timedOut) reject(error);
+            }
+        );
+    });
+
+/** DD/MM/YYYY built by hand, so it does not depend on the phone's language setting. */
+const formatDateText = (value: Date): string => {
+    const day = String(value.getDate()).padStart(2, '0');
+    const month = String(value.getMonth() + 1).padStart(2, '0');
+    return `${day}/${month}/${value.getFullYear()}`;
+};
+
+const errorText = (error: unknown): string =>
+    error instanceof Error && error.message ? error.message : 'Unknown error';
 
 export default function CreateReceiptScreen({ navigation }: any) {
     const { theme } = useTheme();
@@ -57,14 +104,32 @@ export default function CreateReceiptScreen({ navigation }: any) {
     // Loading states
     const [isGenerating, setIsGenerating] = useState(false);
 
-    useEffect(() => {
-        loadInitialData();
-        setCurrentDate();
-    }, []);
+    // Blocks a second tap straight away (state only takes effect after a re-render).
+    const isGeneratingRef = useRef(false);
+    // A receipt whose PDF exists but whose saving did not finish. "Try Again" continues
+    // from here (same record id, same number, same PDF) as long as the form is unchanged.
+    const pendingRef = useRef<{
+        formKey: string;
+        receipt: Receipt;
+        pdfPath: string;
+        recordSaved: boolean;
+    } | null>(null);
+    // The receipt made from this form once it is stored. While this is set, the screen
+    // only shares it again: it never stores a second receipt or takes a second number.
+    const savedReceiptRef = useRef<{ pdfPath: string; fullNumber: string; formKey: string } | null>(null);
+
+    // Reload every time the screen is shown, so an outlet added or a company detail
+    // changed on another screen is picked up without restarting the app.
+    useFocusEffect(
+        useCallback(() => {
+            loadInitialData();
+            setCurrentDate();
+        }, [])
+    );
 
     useEffect(() => {
         // Update amount in words when amount changes
-        const numAmount = parseFloat(amount) || 0;
+        const numAmount = roundToPaise(parseAmountOr(amount, 0));
         if (numAmount > 0) {
             setAmountInWords(numberToWords(numAmount));
         } else {
@@ -73,11 +138,7 @@ export default function CreateReceiptScreen({ navigation }: any) {
     }, [amount]);
 
     const setCurrentDate = () => {
-        const today = new Date();
-        const day = String(today.getDate()).padStart(2, '0');
-        const month = String(today.getMonth() + 1).padStart(2, '0');
-        const year = today.getFullYear();
-        setDate(`${day}/${month}/${year}`);
+        setDate(formatDateText(new Date()));
     };
 
     const loadInitialData = async () => {
@@ -85,19 +146,28 @@ export default function CreateReceiptScreen({ navigation }: any) {
             // Load outlets
             const loadedOutlets = await OutletService.getOutlets();
             setOutlets(loadedOutlets);
+            // Keep the chosen payee in step with any edit made on the Outlets screen
+            setSelectedOutlet((current) =>
+                current ? loadedOutlets.find((o) => o.id === current.id) ?? current : current
+            );
 
             // Load company settings
             const settings = await CompanySettingsService.getSettings();
             setCompanySettings(settings);
 
-            // Load next receipt number
-            if (settings?.receiptPrefix) {
-                const { number, fullNumber } = await ReceiptCounterService.getNextReceiptNumber(settings.receiptPrefix);
-                setReceiptNumber(number);
-                setFullReceiptNumber(fullNumber);
-            }
+            // Show the next receipt number (not reserved yet)
+            const pending = pendingRef.current;
+            const next = pending
+                ? { number: pending.receipt.receiptNumber, fullNumber: pending.receipt.fullReceiptNumber }
+                : await ReceiptCounterService.getNextReceiptNumber(getReceiptPrefix(settings));
+            setReceiptNumber(next.number);
+            setFullReceiptNumber(next.fullNumber);
         } catch (error) {
             console.error('Error loading initial data:', error);
+            Alert.alert(
+                'Could Not Load',
+                `The outlets and receipt number could not be read from this phone (${errorText(error)}).\n\nPlease go back and open this screen again.`
+            );
         }
     };
 
@@ -110,35 +180,123 @@ export default function CreateReceiptScreen({ navigation }: any) {
         setSelectedOutlet(null);
     };
 
-    const onChequeDateChange = (event: any, selectedDate?: Date) => {
+    const onChequeDateChange = (event: DateTimePickerEvent, selectedDate?: Date) => {
         setShowChequeDatePicker(false);
-        if (selectedDate) {
-            setChequeDateObj(selectedDate);
-            // Format DD/MM/YYYY
-            const day = String(selectedDate.getDate()).padStart(2, '0');
-            const month = String(selectedDate.getMonth() + 1).padStart(2, '0');
-            const year = selectedDate.getFullYear();
-            setChequeDate(`${day}/${month}/${year}`);
+        // On Android, Cancel also calls this (type 'dismissed', with the old date).
+        // Only a confirmed choice ('set') may fill in the cheque date.
+        if (event.type !== 'set' || !selectedDate) {
+            return;
+        }
+        setChequeDateObj(selectedDate);
+        setChequeDate(formatDateText(selectedDate));
+    };
+
+    const startNextReceipt = () => {
+        resetForm();
+        loadInitialData();
+    };
+
+    // Shares the receipt that is already stored. Never stores anything or takes a number,
+    // so it can be repeated as often as needed.
+    const shareSavedReceipt = async () => {
+        const saved = savedReceiptRef.current;
+        if (!saved) {
+            return;
+        }
+        try {
+            await PDFService.sharePDF(saved.pdfPath);
+
+            Alert.alert(
+                'Success',
+                `Receipt ${saved.fullNumber} has been generated and saved.`,
+                [
+                    {
+                        text: 'Create Another',
+                        onPress: startNextReceipt,
+                    },
+                    {
+                        text: 'Go Home',
+                        onPress: () => navigation.navigate('Home'),
+                    },
+                ]
+            );
+        } catch (error) {
+            console.error('Error sharing receipt:', error);
+            Alert.alert(
+                'Receipt Saved, Sharing Failed',
+                `Receipt ${saved.fullNumber} is saved and its number has been used. Only the sharing failed (${errorText(error)}).\n\nYou can share it again now, or later from Saved Receipts.`,
+                [
+                    {
+                        text: 'Share Again',
+                        onPress: () => handleGenerateReceipt(),
+                    },
+                    {
+                        text: 'Create Another',
+                        onPress: startNextReceipt,
+                    },
+                    {
+                        text: 'Go Home',
+                        onPress: () => navigation.navigate('Home'),
+                    },
+                ]
+            );
         }
     };
 
     const handleGenerateReceipt = async () => {
-        // Validation
-        if (!companySettings?.receiptPrefix) {
-            Alert.alert('Error', 'Please set a Receipt Prefix in Company Settings first.');
+        // A second tap while the first is still working does nothing
+        if (isGeneratingRef.current) {
             return;
         }
 
+        // Everything that goes on the receipt, as typed. If any of it changes, a half-made
+        // receipt is dropped and an already stored one is no longer "this form's receipt".
+        const formKey = JSON.stringify([
+            selectedOutlet?.id, selectedOutlet?.name, selectedOutlet?.address,
+            amount, balanceAmount, paymentMode, bankName, chequeNumber, chequeDate,
+        ]);
+        if (savedReceiptRef.current && savedReceiptRef.current.formKey !== formKey) {
+            savedReceiptRef.current = null;
+        }
+
+        // This form's receipt is already stored: only share it again
+        if (savedReceiptRef.current) {
+            isGeneratingRef.current = true;
+            setIsGenerating(true);
+            try {
+                await shareSavedReceipt();
+            } finally {
+                isGeneratingRef.current = false;
+                setIsGenerating(false);
+            }
+            return;
+        }
+
+        // Validation
         if (!selectedOutlet) {
             Alert.alert('Error', 'Please select a payee (outlet).');
             return;
         }
 
-        const numAmount = parseFloat(amount);
-        if (!numAmount || numAmount <= 0) {
-            Alert.alert('Error', 'Please enter a valid amount.');
+        const typedAmount = parseAmount(amount);
+        const numAmount = roundToPaise(typedAmount);
+        if (Number.isNaN(typedAmount) || numAmount <= 0) {
+            Alert.alert(
+                'Invalid Amount',
+                'Please enter the amount as a number greater than zero, for example 1500 or 1500.50.'
+            );
             return;
         }
+
+        const typedBalance = balanceAmount.trim() === '' ? 0 : parseAmount(balanceAmount);
+        if (Number.isNaN(typedBalance)) {
+            Alert.alert(
+                'Invalid Balance Amount',
+                'Please enter the balance amount as a number (for example 250 or 250.50), or leave it empty if there is no balance.'
+            );
+            return;
+        }
+        const numBalance = roundToPaise(typedBalance);
 
         if (paymentMode === 'BANK' && !bankName.trim()) {
             Alert.alert('Error', 'Please enter the bank name.');
@@ -156,76 +314,93 @@ export default function CreateReceiptScreen({ navigation }: any) {
             }
         }
 
+        isGeneratingRef.current = true;
         setIsGenerating(true);
 
+        let fullNumber = fullReceiptNumber;
         try {
-            // DON'T reserve the number yet - just preview it for the receipt object
-            // The actual reservation happens AFTER successful PDF generation
-            const { number, fullNumber } = await ReceiptCounterService.getNextReceiptNumber(companySettings.receiptPrefix);
+            // One receipt is saved at a time, start to finish.
+            await withLock('receipt-save', async () => {
+                // Strict read: a receipt is never printed with a blank letterhead
+                const settings = await CompanySettingsService.getSettingsStrict();
+                const prefix = getReceiptPrefix(settings);
 
-            // Create receipt object (with preview number)
-            const receipt: Receipt = {
-                id: Date.now().toString(),
-                receiptNumber: number,
-                receiptPrefix: companySettings.receiptPrefix,
-                fullReceiptNumber: fullNumber,
-                date,
-                paymentMode,
-                bankName: paymentMode === 'BANK' ? bankName : undefined,
-                chequeNumber: paymentMode === 'CHEQUE' ? chequeNumber : undefined,
-                chequeDate: paymentMode === 'CHEQUE' ? chequeDate : undefined,
-                payeeName: selectedOutlet.name,
-                payeeAddress: selectedOutlet.address,
-                amount: numAmount,
-                amountInWords,
-                balanceAmount: parseFloat(balanceAmount) || 0,
-                createdAt: new Date().toISOString(),
-            };
+                let pending = pendingRef.current;
+                if (pending && pending.formKey !== formKey && !pending.recordSaved) {
+                    await PDFService.deletePDF(pending.pdfPath).catch(() => undefined);
+                    pendingRef.current = pending = null;
+                }
 
-            // Generate PDF with timeout (15 seconds)
-            const PDF_TIMEOUT_MS = 15000;
-            const generatePDFPromise = PDFService.generateReceiptPDF(receipt, companySettings);
-            const timeoutPromise = new Promise<never>((_, reject) =>
-                setTimeout(() => reject(new Error('PDF generation timed out. Please try again.')), PDF_TIMEOUT_MS)
-            );
+                if (!pending) {
+                    // 1. The number: checked now, recorded as used only after the receipt is stored,
+                    //    so a failed print does not leave a gap in the numbering.
+                    const next = await ReceiptCounterService.getNextReceiptNumberStrict(prefix);
+                    fullNumber = next.fullNumber;
+                    const now = new Date();
+                    const receiptDate = formatDateText(now); // the date field is read-only and always means today
+                    setDate(receiptDate);
+                    setReceiptNumber(next.number);
+                    setFullReceiptNumber(next.fullNumber);
 
-            const pdfPath = await Promise.race([generatePDFPromise, timeoutPromise]);
+                    const receipt: Receipt = {
+                        id: `${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
+                        receiptNumber: next.number,
+                        receiptPrefix: prefix,
+                        fullReceiptNumber: next.fullNumber,
+                        date: receiptDate,
+                        paymentMode,
+                        bankName: paymentMode === 'BANK' ? bankName.trim() : undefined,
+                        chequeNumber: paymentMode === 'CHEQUE' ? chequeNumber.trim() : undefined,
+                        chequeDate: paymentMode === 'CHEQUE' ? chequeDate : undefined,
+                        payeeName: selectedOutlet.name,
+                        payeeAddress: selectedOutlet.address,
+                        amount: numAmount,
+                        amountInWords: numberToWords(numAmount),
+                        balanceAmount: numBalance,
+                        createdAt: now.toISOString(),
+                    };
 
-            // PDF generated successfully - NOW reserve the receipt number
-            // This prevents number skipping if PDF generation fails
-            await ReceiptCounterService.reserveNextReceiptNumber(companySettings.receiptPrefix);
-            console.log(`Receipt number ${fullNumber} reserved after successful PDF generation`);
+                    // 2. Print the PDF
+                    const pdfPath = await printReceipt(receipt, settings);
+                    pending = {
+                        formKey,
+                        receipt: { ...receipt, pdfFileName: pdfPath.split('/').pop() },
+                        pdfPath,
+                        recordSaved: false,
+                    };
+                    pendingRef.current = pending;
+                }
+                fullNumber = pending.receipt.fullReceiptNumber;
 
-            // Save receipt to storage
-            await ReceiptStorageService.saveReceipt(receipt);
+                // 3. Store the receipt (same id on a retry, so never two copies)
+                if (!pending.recordSaved) {
+                    await ReceiptStorageService.saveReceipt(pending.receipt);
+                    pending.recordSaved = true;
+                }
 
-            // Share the PDF
-            await PDFService.sharePDF(pdfPath);
+                // 4. Record the number as used (the counter only moves up, so a retry is harmless)
+                await ReceiptCounterService.useReceiptNumber(
+                    pending.receipt.receiptPrefix,
+                    parseInt(pending.receipt.receiptNumber, 10)
+                );
 
-            Alert.alert(
-                'Success',
-                `Receipt ${fullNumber} has been generated and saved.`,
-                [
-                    {
-                        text: 'Create Another',
-                        onPress: () => {
-                            resetForm();
-                            loadInitialData();
-                        },
-                    },
-                    {
-                        text: 'Go Home',
-                        onPress: () => navigation.navigate('Home'),
-                    },
-                ]
-            );
+                // Stored: from here on this form can only share the receipt again
+                savedReceiptRef.current = { pdfPath: pending.pdfPath, fullNumber, formKey };
+                pendingRef.current = null;
+            });
+
+            // Share the PDF (a sharing failure is reported there, the receipt stays saved)
+            await shareSavedReceipt();
         } catch (error) {
             console.error('Error generating receipt:', error);
-            const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+            const errorMessage = errorText(error);
+            const stored = !!pendingRef.current?.recordSaved;
 
             Alert.alert(
-                'Receipt Generation Failed',
-                `${errorMessage}\n\nThe receipt number has NOT been used. You can try again.`,
+                stored ? 'Receipt Saved, But Not Finished' : 'Receipt Generation Failed',
+                stored
+                    ? `Receipt ${fullNumber} was saved, but the receipt numbering could not be updated.\n\n${errorMessage}\n\nTap Try Again to finish. Do not create this receipt again.`
+                    : `${errorMessage}\n\nNothing was saved and the receipt number has NOT been used. You can try again.`,
                 [
                     {
                         text: 'Try Again',
@@ -238,11 +413,13 @@ export default function CreateReceiptScreen({ navigation }: any) {
                 ]
             );
         } finally {
+            isGeneratingRef.current = false;
             setIsGenerating(false);
         }
     };
 
     const resetForm = () => {
+        savedReceiptRef.current = null;
         setPaymentMode('CASH');
         setBankName('');
         setChequeNumber('');
@@ -290,7 +467,7 @@ export default function CreateReceiptScreen({ navigation }: any) {
                         <View style={styles.halfInput}>
                             <Text style={styles.label}>Receipt No.</Text>
                             <View style={styles.readOnlyInput}>
-                                <Text style={styles.readOnlyText}>{fullReceiptNumber || 'Set prefix in settings'}</Text>
+                                <Text style={styles.readOnlyText}>{fullReceiptNumber || '-'}</Text>
                             </View>
                         </View>
                         <View style={styles.halfInput}>

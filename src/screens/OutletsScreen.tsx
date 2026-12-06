@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import {
   View,
   Text,
@@ -29,10 +29,7 @@ export default function OutletsScreen({ navigation }: OutletsScreenProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    loadOutlets();
-  }, []);
-
+  // Runs when the screen first opens and every time it is shown again
   useFocusEffect(
     React.useCallback(() => {
       loadOutlets();
@@ -150,7 +147,7 @@ export default function OutletsScreen({ navigation }: OutletsScreenProps) {
 
       <TouchableOpacity
         style={styles.addButton}
-        onPress={() => navigation.navigate('AddOutlet')}
+        onPress={() => navigation.navigate('AddOutlet', {})}
       >
         <Text style={styles.addButtonText}>+ Add Outlet</Text>
       </TouchableOpacity>

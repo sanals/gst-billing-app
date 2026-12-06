@@ -27,7 +27,7 @@ export interface Invoice {
 
   // State Information
   state: string; // e.g., "Kerala"
-  stateCode: string; // e.g., "22"
+  stateCode: string; // GST state code, e.g. "32" for Kerala
 
   // Line Items
   items: InvoiceItem[];
@@ -53,5 +53,10 @@ export interface Invoice {
 
   // Timestamps
   createdAt: string;
+
+  /** File name of this invoice's PDF in the invoices folder (invoices saved by newer app versions). */
+  pdfFileName?: string;
+  /** True once this invoice's quantities were taken out of stock (so a retry or a delete acts once). */
+  stockDeducted?: boolean;
 }
 

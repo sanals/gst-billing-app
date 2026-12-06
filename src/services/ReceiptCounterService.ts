@@ -1,112 +1,69 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { NumberCounter } from './NumberCounter';
 
-const RECEIPT_COUNTER_KEY = '@receipt_counter';
+const counter = new NumberCounter('@receipt_counter', 'REC');
 
-interface CounterData {
-    [key: string]: number | string;
-}
+type Numbered = { number: string; fullNumber: string };
 
+const numbered = (prefix: string, n: number): Numbered => ({
+    number: n.toString(),
+    fullNumber: counter.format(prefix, n),
+});
+
+/** Receipt numbering. All the real work is in NumberCounter. */
 export class ReceiptCounterService {
-
-    static async getNextReceiptNumber(prefix: string): Promise<{
-        number: string;
-        fullNumber: string;
-    }> {
-        try {
-            const counters = await this.loadCounters();
-            const currentNumber = (counters[prefix] as number) || 0;
-            const nextNumber = currentNumber + 1;
-
-            return {
-                number: nextNumber.toString(),
-                fullNumber: `${prefix}-${nextNumber}`,
-            };
-        } catch (error) {
-            console.error('Error getting next receipt number:', error);
-            return {
-                number: '1',
-                fullNumber: `${prefix}-1`,
-            };
-        }
+    /** The prefix as printed (trimmed; "REC" when blank). */
+    static cleanPrefix(prefix: string | null | undefined): string {
+        return counter.cleanPrefix(prefix);
     }
 
-    static async reserveNextReceiptNumber(prefix: string): Promise<{
-        number: string;
-        fullNumber: string;
-    }> {
-        try {
-            const counters = await this.loadCounters();
-            const currentNumber = (counters[prefix] as number) || 0;
-            const nextNumber = currentNumber + 1;
-
-            counters[prefix] = nextNumber;
-            await this.saveCounters(counters);
-
-            console.log(`Receipt number reserved for ${prefix}: ${nextNumber}`);
-
-            return {
-                number: nextNumber.toString(),
-                fullNumber: `${prefix}-${nextNumber}`,
-            };
-        } catch (error) {
-            console.error('Error reserving receipt number:', error);
-            throw error;
-        }
+    /**
+     * The next receipt number, WITHOUT reserving it. For showing on screen only.
+     * Gives "<prefix>-1" if storage cannot be read.
+     */
+    static async getNextReceiptNumber(prefix: string): Promise<Numbered> {
+        return numbered(prefix, (await counter.getCurrent(prefix)) + 1);
     }
 
+    /** The next receipt number, WITHOUT reserving it. THROWS if storage cannot be read. */
+    static async getNextReceiptNumberStrict(prefix: string): Promise<Numbered> {
+        return numbered(prefix, (await counter.getCurrentStrict(prefix)) + 1);
+    }
+
+    /** Takes the next number and records it as used, as one step. */
+    static async reserveNextReceiptNumber(prefix: string): Promise<Numbered> {
+        return numbered(prefix, await counter.reserveNext(prefix));
+    }
+
+    /**
+     * Records that this receipt number has been used. The counter only moves up, so it
+     * is safe to call again when a save is retried.
+     */
+    static async useReceiptNumber(prefix: string, number: number): Promise<void> {
+        await counter.markUsed(prefix, number);
+    }
+
+    /** Last number used (0 if none, or if storage cannot be read). */
     static async getCurrentCounter(prefix: string): Promise<number> {
-        try {
-            const counters = await this.loadCounters();
-            return (counters[prefix] as number) || 0;
-        } catch (error) {
-            console.error('Error getting current counter:', error);
-            return 0;
-        }
+        return counter.getCurrent(prefix);
     }
 
+    /** Sets the counter to exactly `value`. THROWS on storage failure. */
     static async setCounter(prefix: string, value: number): Promise<void> {
-        try {
-            const counters = await this.loadCounters();
-            counters[prefix] = value;
-            await this.saveCounters(counters);
-            console.log(`Receipt counter set for ${prefix}: ${value}`);
-        } catch (error) {
-            console.error('Error setting counter:', error);
-            throw error;
-        }
+        await counter.set(prefix, value);
     }
 
+    /** Restarts numbering for a prefix. Numbers already issued will be issued again. */
     static async resetCounter(prefix: string, startFrom: number = 0): Promise<void> {
-        try {
-            const counters = await this.loadCounters();
-            counters[prefix] = startFrom;
-            await this.saveCounters(counters);
-            console.log(`Receipt counter reset for ${prefix} to: ${startFrom}`);
-        } catch (error) {
-            console.error('Error resetting counter:', error);
-            throw error;
-        }
+        await counter.set(prefix, startFrom);
     }
 
-    private static async loadCounters(): Promise<CounterData> {
-        try {
-            const data = await AsyncStorage.getItem(RECEIPT_COUNTER_KEY);
-            if (data) {
-                return JSON.parse(data);
-            }
-            return {};
-        } catch (error) {
-            console.error('Error loading receipt counters:', error);
-            return {};
-        }
+    /** Every counter (for backups). THROWS if storage cannot be read. */
+    static async getAllCounters(): Promise<Record<string, number>> {
+        return counter.getAllStrict();
     }
 
-    private static async saveCounters(counters: CounterData): Promise<void> {
-        try {
-            await AsyncStorage.setItem(RECEIPT_COUNTER_KEY, JSON.stringify(counters));
-        } catch (error) {
-            console.error('Error saving receipt counters:', error);
-            throw error;
-        }
+    /** Brings in counters from a backup; each ends up as the higher of the two values. */
+    static async mergeCounters(incoming: unknown): Promise<void> {
+        await counter.mergeFrom(incoming);
     }
 }

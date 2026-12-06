@@ -24,8 +24,13 @@ const ProductsScreen = ({ navigation }: any) => {
   const [searchQuery, setSearchQuery] = useState('');
 
   const loadProducts = async () => {
-    const data = await StorageService.getProducts();
-    setProducts(data);
+    try {
+      const data = await StorageService.getProducts();
+      setProducts(data);
+    } catch (error) {
+      console.error('Error loading products:', error);
+      Alert.alert('Error', 'The product list could not be read from this phone. Please go back and open this screen again.');
+    }
   };
 
   // Reload products when screen comes into focus (e.g., after adding a product)
@@ -44,8 +49,13 @@ const ProductsScreen = ({ navigation }: any) => {
         {
           text: 'Delete',
           onPress: async () => {
-            await StorageService.deleteProduct(productId);
-            loadProducts();
+            try {
+              await StorageService.deleteProduct(productId);
+            } catch (error) {
+              console.error('Error deleting product:', error);
+              Alert.alert('Error', 'Failed to delete product');
+            }
+            await loadProducts();
           },
         },
       ]

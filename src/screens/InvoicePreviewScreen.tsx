@@ -12,7 +12,6 @@ import {
   Linking,
   BackHandler,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { StatusBar } from 'expo-status-bar';
@@ -25,25 +24,97 @@ import { InvoiceCounterService } from '../services/InvoiceCounterService';
 import { InvoiceStorageService } from '../services/InvoiceStorageService';
 import { StockService } from '../services/StockService';
 import { numberToWords } from '../utils/numberToWords';
+import { withLock } from '../services/SafeStore';
+
+const PDF_TIMEOUT_MS = 15000; // a print that takes longer than this is treated as failed
+
+/** How far saving this invoice has got, so "Try Again" continues instead of starting over. */
+type SaveProgress = {
+  invoice: Invoice | null; // the invoice with its final number, once that is decided
+  pdfPath: string | null;
+  recordSaved: boolean;
+  numberUsed: boolean;
+  stockDone: boolean;
+};
+
+/**
+ * One attempt at printing. If it runs past the time limit the attempt counts as failed,
+ * and the PDF it may still produce later is thrown away so no stray file is left.
+ */
+const printOnce = (invoice: Invoice, settings: CompanySettings): Promise<string> =>
+  new Promise((resolve, reject) => {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error('PDF generation timed out. Please try again.'));
+    }, PDF_TIMEOUT_MS);
+    PDFService.generateInvoicePDF(invoice, settings).then(
+      (path) => {
+        clearTimeout(timer);
+        if (timedOut) {
+          PDFService.deletePDF(path).catch(() => undefined);
+        } else {
+          resolve(path);
+        }
+      },
+      (error) => {
+        clearTimeout(timer);
+        if (!timedOut) reject(error);
+      }
+    );
+  });
+
+/** Printing sometimes fails the first time on a cold start: try once more before giving up. */
+const printWithRetry = async (invoice: Invoice, settings: CompanySettings): Promise<string> => {
+  try {
+    return await printOnce(invoice, settings);
+  } catch (error) {
+    console.log('PDF generation failed, retrying once...', error);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return printOnce(invoice, settings);
+  }
+};
 
 const InvoicePreviewScreen = ({ route, navigation }: any) => {
   const { theme, themeMode } = useTheme();
   const styles = getStyles(theme);
-  const { invoice, isManualNumber, manualNumberValue } = route.params as {
+  const { invoice: draftInvoice, isManualNumber } = route.params as {
     invoice: Invoice;
     isManualNumber?: boolean;
     manualNumberValue?: number;
   };
+  // The number is checked again when saving and can move on if another invoice took it.
+  const [invoice, setInvoice] = React.useState<Invoice>(draftInvoice);
   const [generating, setGenerating] = React.useState(false);
   const [savedFilePath, setSavedFilePath] = React.useState<string | null>(null);
+  // True once the invoice record is stored: from then on "back" must not return to the form.
+  const [recordSaved, setRecordSaved] = React.useState(false);
+  const savingRef = React.useRef(false);
+  const progressRef = React.useRef<SaveProgress>({
+    invoice: null,
+    pdfPath: null,
+    recordSaved: false,
+    numberUsed: false,
+    stockDone: false,
+  });
   const [companySettings, setCompanySettings] = React.useState<CompanySettings | null>(null);
 
   React.useEffect(() => {
     loadCompanySettings();
   }, []);
 
+  // While the invoice is being saved, leaving the screen is blocked. Going back to the
+  // form in the middle of a save let the same invoice be generated a second time.
   React.useEffect(() => {
-    if (savedFilePath) {
+    return navigation.addListener('beforeRemove', (e: any) => {
+      if (savingRef.current) {
+        e.preventDefault();
+      }
+    });
+  }, [navigation]);
+
+  React.useEffect(() => {
+    if (savedFilePath || recordSaved) {
       // Disable the header back button and swipe back gesture
       navigation.setOptions({
         headerLeft: () => (
@@ -51,7 +122,7 @@ const InvoicePreviewScreen = ({ route, navigation }: any) => {
             onPress={() => navigation.popToTop()}
             style={{ marginLeft: 15, padding: 5 }}
           >
-            <Ionicons name="home" size={24} color={theme.text.primary} />
+            <Text style={{ fontSize: 22 }}>🏠</Text>
           </TouchableOpacity>
         ),
         gestureEnabled: false,
@@ -70,40 +141,18 @@ const InvoicePreviewScreen = ({ route, navigation }: any) => {
 
       return () => backHandler.remove();
     }
-  }, [savedFilePath, navigation, theme]);
+  }, [savedFilePath, recordSaved, navigation, theme]);
 
   const loadCompanySettings = async () => {
     const settings = await CompanySettingsService.getSettings();
     setCompanySettings(settings);
   };
 
-  const handleGeneratePDF = async (retryCount = 0) => {
-    setGenerating(true);
-
-    // Timeout wrapper to prevent infinite hang
-    const PDF_TIMEOUT_MS = 15000; // 15 seconds timeout
-
-    const generateWithTimeout = async (): Promise<string> => {
-      return new Promise(async (resolve, reject) => {
-        const timeoutId = setTimeout(() => {
-          reject(new Error('PDF generation timed out. Please try again.'));
-        }, PDF_TIMEOUT_MS);
-
-        try {
-          const filePath = await PDFService.generateInvoicePDF(invoice, companySettings);
-          clearTimeout(timeoutId);
-          resolve(filePath);
-        } catch (error) {
-          clearTimeout(timeoutId);
-          reject(error);
-        }
-      });
-    };
-
-    const showSuccessAlert = (path: string) => {
+  const handleGeneratePDF = async () => {
+    const showSuccessAlert = (path: string, savedNumber: string) => {
       Alert.alert(
         'Success',
-        `Invoice ${invoice.fullInvoiceNumber} has been saved and generated successfully!`,
+        `Invoice ${savedNumber} has been saved and generated successfully!`,
         [
           {
             text: 'Share',
@@ -145,78 +194,115 @@ const InvoicePreviewScreen = ({ route, navigation }: any) => {
     };
 
     if (savedFilePath) {
-      showSuccessAlert(savedFilePath);
-      setGenerating(false);
+      showSuccessAlert(savedFilePath, invoice.fullInvoiceNumber);
       return;
     }
+    if (savingRef.current) return; // a second tap while saving
+    savingRef.current = true;
+    setGenerating(true);
 
+    const progress = progressRef.current;
     try {
-      if (retryCount === 0) {
-        console.log('Starting PDF generation...');
-        console.log('Invoice data:', JSON.stringify(invoice, null, 2));
-      } else {
-        console.log(`Retrying PDF generation (Attempt ${retryCount + 1})...`);
-      }
+      // One invoice is saved at a time, start to finish.
+      await withLock('invoice-save', async () => {
+        const settings = await CompanySettingsService.getSettingsStrict();
 
-      const filePath = await generateWithTimeout();
+        // 1. Decide the final number and re-check stock (only before a PDF exists)
+        if (!progress.invoice) {
+          let finalInvoice = draftInvoice;
+          if (!isManualNumber) {
+            const next = await InvoiceCounterService.getNextInvoiceNumberStrict(draftInvoice.invoicePrefix);
+            if (next.number !== draftInvoice.invoiceNumber) {
+              finalInvoice = {
+                ...draftInvoice,
+                invoiceNumber: next.number,
+                fullInvoiceNumber: next.fullNumber,
+              };
+            }
+          }
+          const stock = await StockService.validateStockForInvoice(finalInvoice.items);
+          if (!stock.valid) {
+            throw new Error(stock.message || 'Some products do not have enough stock');
+          }
+          progress.invoice = finalInvoice;
+          setInvoice(finalInvoice);
+        }
 
-      console.log('PDF generated successfully at:', filePath);
+        // 2. Print the PDF
+        if (!progress.pdfPath) {
+          console.log('Starting PDF generation for', progress.invoice.fullInvoiceNumber);
+          progress.pdfPath = await printWithRetry(progress.invoice, settings);
+        }
 
-      // Save invoice to storage
-      await InvoiceStorageService.saveInvoice(invoice);
-      console.log('Invoice data saved to storage');
+        // 3. Store the invoice record (same id on a retry, so never two copies)
+        if (!progress.recordSaved) {
+          const stored: Invoice = {
+            ...progress.invoice,
+            pdfFileName: progress.pdfPath.split('/').pop(),
+            stockDeducted: false,
+          };
+          await InvoiceStorageService.saveInvoice(stored);
+          progress.invoice = stored;
+          progress.recordSaved = true;
+          setRecordSaved(true);
+        }
 
-      // PDF generated successfully - NOW reserve the invoice number
-      // This prevents number skipping if PDF generation fails/times out
-      if (!isManualNumber) {
-        await InvoiceCounterService.reserveNextInvoiceNumber(invoice.invoicePrefix);
-        console.log(`Invoice number ${invoice.fullInvoiceNumber} reserved after successful PDF generation`);
-      } else if (isManualNumber && manualNumberValue) {
-        await InvoiceCounterService.useInvoiceNumber(invoice.invoicePrefix, manualNumberValue);
-        console.log(`Manual invoice number used: ${manualNumberValue}`);
-      }
+        // 4. Record the number as used (the counter only moves up, so a retry is harmless)
+        if (!progress.numberUsed) {
+          await InvoiceCounterService.useInvoiceNumber(
+            progress.invoice.invoicePrefix,
+            parseInt(progress.invoice.invoiceNumber, 10)
+          );
+          progress.numberUsed = true;
+        }
 
-      // Deduct stock for invoice items
-      try {
-        await StockService.deductStockForInvoice(invoice.items);
-        console.log('StockService: Stock deducted successfully');
-      } catch (error) {
-        console.error('StockService: Error deducting stock:', error);
-        // Don't fail invoice generation if stock deduction fails, but log it
-      }
+        // 5. Take the quantities out of stock, once
+        if (!progress.stockDone) {
+          await StockService.deductStockForInvoice(progress.invoice.items);
+          progress.stockDone = true;
+          const stored: Invoice = { ...progress.invoice, stockDeducted: true };
+          progress.invoice = stored;
+          await InvoiceStorageService.saveInvoice(stored).catch((error) =>
+            console.error('Could not mark stock as deducted on the invoice record', error)
+          );
+        }
+      });
 
-      setSavedFilePath(filePath);
+      const path = progress.pdfPath as string;
+      const savedNumber = (progress.invoice as Invoice).fullInvoiceNumber;
+      savingRef.current = false;
       setGenerating(false);
-      showSuccessAlert(filePath);
+      setSavedFilePath(path);
+      showSuccessAlert(path, savedNumber);
     } catch (error) {
-      console.error(`PDF Generation Error (Attempt ${retryCount + 1}):`, error);
-
-      // Retry logic: If it failed and we haven't retried yet, try once more
-      if (retryCount < 1) {
-        console.log('Retrying PDF generation in 500ms...');
-        setTimeout(() => {
-          handleGeneratePDF(retryCount + 1);
-        }, 500);
-        return;
-      }
-
+      console.error('Invoice save error:', error);
+      savingRef.current = false;
       setGenerating(false);
 
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      const number = progress.invoice?.fullInvoiceNumber || invoice.fullInvoiceNumber;
+
+      if (progress.recordSaved) {
+        // The invoice exists. Only the follow-up (numbering or stock) is unfinished.
+        const pending = !progress.numberUsed ? 'the invoice numbering' : 'the stock';
+        Alert.alert(
+          'Invoice Saved, But Not Finished',
+          `Invoice ${number} was saved, but ${pending} could not be updated.\n\n${errorMessage}\n\n` +
+          'Tap Try Again to finish. Do not create this invoice again.',
+          [
+            { text: 'Try Again', onPress: () => handleGeneratePDF() },
+            { text: 'Go Home', onPress: () => navigation.popToTop(), style: 'cancel' },
+          ]
+        );
+        return;
+      }
 
       Alert.alert(
-        'PDF Generation Failed',
-        `${errorMessage}\n\nThe invoice number has NOT been used. You can try again.`,
+        'Invoice Not Saved',
+        `${errorMessage}\n\nNothing was saved and the invoice number has NOT been used. You can try again.`,
         [
-          {
-            text: 'Try Again',
-            onPress: () => handleGeneratePDF(0), // Reset retry count on manual retry
-          },
-          {
-            text: 'Cancel',
-            onPress: () => navigation.goBack(),
-            style: 'cancel',
-          },
+          { text: 'Try Again', onPress: () => handleGeneratePDF() },
+          { text: 'Cancel', onPress: () => navigation.goBack(), style: 'cancel' },
         ]
       );
     }
@@ -228,7 +314,7 @@ const InvoicePreviewScreen = ({ route, navigation }: any) => {
       <StatusBar style={themeMode === 'dark' ? 'light' : 'dark'} />
       <ScrollView style={styles.scrollView}>
         <View style={styles.preview}>
-          <Text style={styles.companyName}>{companySettings?.name || 'JANAKI ENTERPRISES'}</Text>
+          <Text style={styles.companyName}>{companySettings?.name || 'Company name not set'}</Text>
           <Text style={styles.address}>{companySettings?.address1}</Text>
           <Text style={styles.address}>{companySettings?.address2}, {companySettings?.city}-{companySettings?.pincode}</Text>
           <Text style={styles.gstin}>GSTIN/UIN: {companySettings?.gstin}</Text>
@@ -368,7 +454,7 @@ const InvoicePreviewScreen = ({ route, navigation }: any) => {
             {/* Signature Section */}
             <View style={styles.signatureSection}>
               <View style={styles.forCompanyContainer}>
-                <Text style={styles.forCompany}>For {companySettings?.name || 'JANAKI ENTERPRISES'}</Text>
+                <Text style={styles.forCompany}>For {companySettings?.name || 'Company name not set'}</Text>
                 <Image
                   source={require('../../assets/seal.png')}
                   style={styles.seal}
@@ -384,7 +470,7 @@ const InvoicePreviewScreen = ({ route, navigation }: any) => {
 
       <TouchableOpacity
         style={styles.generateButton}
-        onPress={() => handleGeneratePDF(0)}
+        onPress={() => handleGeneratePDF()}
         disabled={generating}
       >
         {generating ? (

@@ -4,29 +4,33 @@ import Constants from 'expo-constants';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const GOOGLE_USER_KEY = 'google_user';
-const GOOGLE_TOKENS_KEY = 'google_tokens';
+// Older versions kept an access token here. Tokens are no longer stored: an access
+// token only lasts about an hour, so a fresh one is asked for before every Drive call.
+const LEGACY_GOOGLE_TOKENS_KEY = 'google_tokens';
 
-interface GoogleTokens {
-  accessToken: string;
-  refreshToken?: string;
-  expiresAt: number;
-}
+/** The signed-in person's profile (name, email...). Never holds tokens. */
+export type GoogleUser = User['user'];
 
 interface GoogleAuthContextType {
-  user: User | null;
+  user: GoogleUser | null;
   isLoading: boolean;
   isAuthenticated: boolean;
-  accessToken: string | null;
-  signIn: () => Promise<void>;
+  /** Resolves true when signed in, false when the user backed out. Throws on a real error. */
+  signIn: () => Promise<boolean>;
+  /** Always signs out on this phone. Never throws. */
   signOut: () => Promise<void>;
+  /**
+   * Gives a fresh access token for one Google Drive operation, or null when one
+   * cannot be had (no internet, or the Google session has ended). Call it right
+   * before each Drive operation; do not keep the token.
+   */
   refreshAccessToken: () => Promise<string | null>;
 }
 
 const GoogleAuthContext = createContext<GoogleAuthContextType | undefined>(undefined);
 
 export function GoogleAuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [user, setUser] = useState<GoogleUser | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
@@ -68,26 +72,40 @@ export function GoogleAuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  /** Forgets the account on this phone (screen state and storage). Never throws. */
+  const clearLocalUser = async () => {
+    setUser(null);
+    try {
+      await AsyncStorage.multiRemove([GOOGLE_USER_KEY, LEGACY_GOOGLE_TOKENS_KEY]);
+    } catch (error) {
+      console.error('Error clearing saved Google user:', error);
+    }
+  };
+
   const loadSavedUser = async () => {
     try {
-      const [userJson, tokensJson] = await Promise.all([
-        AsyncStorage.getItem(GOOGLE_USER_KEY),
-        AsyncStorage.getItem(GOOGLE_TOKENS_KEY),
-      ]);
+      const userJson = await AsyncStorage.getItem(GOOGLE_USER_KEY);
+      const savedUser = userJson ? JSON.parse(userJson) : null;
 
-      if (userJson && tokensJson) {
-        const savedUser = JSON.parse(userJson);
-        const savedTokens: GoogleTokens = JSON.parse(tokensJson);
-
-        // Check if token is expired
-        if (savedTokens.expiresAt > Date.now()) {
+      // Stay signed in across restarts whatever the age of the last token:
+      // a fresh token is fetched when a Drive operation needs one.
+      if (savedUser && typeof savedUser === 'object' && typeof savedUser.email === 'string') {
+        let hasGoogleSession = true;
+        try {
+          hasGoogleSession = GoogleSignin.hasPreviousSignIn();
+        } catch (error) {
+          // Could not ask; keep the saved account, a Drive operation will find out.
+        }
+        if (hasGoogleSession) {
           setUser(savedUser);
-          setAccessToken(savedTokens.accessToken);
         } else {
-          // Token expired, try to refresh
-          await refreshAccessToken();
+          // The profile was saved but Google no longer has a session on this phone.
+          await clearLocalUser();
         }
       }
+
+      // Drop the access token older versions left in storage.
+      AsyncStorage.removeItem(LEGACY_GOOGLE_TOKENS_KEY).catch(() => {});
     } catch (error) {
       console.error('Error loading saved user:', error);
     } finally {
@@ -95,7 +113,7 @@ export function GoogleAuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const signIn = async () => {
+  const signIn = async (): Promise<boolean> => {
     try {
       setIsLoading(true);
 
@@ -104,26 +122,23 @@ export function GoogleAuthProvider({ children }: { children: ReactNode }) {
 
       // Sign in
       const response = await GoogleSignin.signIn();
-      
-      if (response && response.type === 'success') {
-        const { user: googleUser } = response.data;
-        setUser(googleUser);
 
-        // Get tokens
-        const tokens = await GoogleSignin.getTokens();
-        const googleTokens: GoogleTokens = {
-          accessToken: tokens.accessToken,
-          expiresAt: Date.now() + 3600 * 1000, // 1 hour
-        };
-
-        setAccessToken(tokens.accessToken);
-
-        // Save to storage
-        await AsyncStorage.setItem(GOOGLE_USER_KEY, JSON.stringify(googleUser));
-        await AsyncStorage.setItem(GOOGLE_TOKENS_KEY, JSON.stringify(googleTokens));
-
-        console.log('Google Sign-In successful');
+      if (!response || response.type !== 'success') {
+        // The user closed the Google screen without choosing an account.
+        return false;
       }
+
+      const googleUser: GoogleUser = response.data.user;
+      setUser(googleUser);
+
+      try {
+        await AsyncStorage.setItem(GOOGLE_USER_KEY, JSON.stringify(googleUser));
+      } catch (error) {
+        // Signed in for now; the app will ask again after a restart.
+        console.error('Error saving Google user:', error);
+      }
+
+      return true;
     } catch (error) {
       console.error('Google Sign-In error:', error);
       throw error;
@@ -135,32 +150,40 @@ export function GoogleAuthProvider({ children }: { children: ReactNode }) {
   const signOut = async () => {
     try {
       await GoogleSignin.signOut();
-      setUser(null);
-      setAccessToken(null);
-      await AsyncStorage.multiRemove([GOOGLE_USER_KEY, GOOGLE_TOKENS_KEY]);
-      console.log('Google Sign-Out successful');
     } catch (error) {
+      // Still sign out on this phone, or the screen would keep showing the account.
       console.error('Google Sign-Out error:', error);
-      throw error;
     }
+    await clearLocalUser();
   };
 
   const refreshAccessToken = async (): Promise<string | null> => {
     try {
-      const tokens = await GoogleSignin.getTokens();
-      const googleTokens: GoogleTokens = {
-        accessToken: tokens.accessToken,
-        expiresAt: Date.now() + 3600 * 1000,
-      };
+      // After an app restart Google may need a silent sign-in before it gives tokens.
+      if (!GoogleSignin.getCurrentUser()) {
+        const silent = await GoogleSignin.signInSilently();
+        if (silent.type !== 'success') {
+          // The Google session is really gone: show the app as signed out.
+          await clearLocalUser();
+          return null;
+        }
+      }
 
-      setAccessToken(tokens.accessToken);
-      await AsyncStorage.setItem(GOOGLE_TOKENS_KEY, JSON.stringify(googleTokens));
-      
-      return tokens.accessToken;
+      let tokens = await GoogleSignin.getTokens();
+
+      // Android can hand back a cached token. Drop it and ask again so the one
+      // used for the Drive call is new. (Does nothing on iOS, which refreshes itself.)
+      try {
+        await GoogleSignin.clearCachedAccessToken(tokens.accessToken);
+        tokens = await GoogleSignin.getTokens();
+      } catch (error) {
+        // Keep the first token; Drive answers 401 if it is no longer valid.
+      }
+
+      return tokens.accessToken || null;
     } catch (error) {
-      console.error('Token refresh error:', error);
-      // If refresh fails, sign out
-      await signOut();
+      // No internet, or Google refused. Do not sign the user out for this.
+      console.error('Token refresh error:', error instanceof Error ? error.message : 'unknown error');
       return null;
     }
   };
@@ -173,7 +196,6 @@ export function GoogleAuthProvider({ children }: { children: ReactNode }) {
         user,
         isLoading,
         isAuthenticated,
-        accessToken,
         signIn,
         signOut,
         refreshAccessToken,

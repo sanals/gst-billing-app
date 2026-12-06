@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -12,21 +12,70 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../contexts/ThemeContext';
-import { CompanySettings } from '../types/company';
+import { CompanySettings, DEFAULT_COMPANY_SETTINGS } from '../types/company';
 import { CompanySettingsService } from '../services/CompanySettingsService';
 import { BackupService } from '../services/BackupService';
 import { InvoiceCounterService } from '../services/InvoiceCounterService';
 import { ReceiptCounterService } from '../services/ReceiptCounterService';
 import { useGoogleAuth } from '../contexts/GoogleAuthContext';
+import { sanitizeDecimalText, parseAmount } from '../utils/numberInput';
+
+type CounterKind = 'invoice' | 'receipt';
+
+// Characters that cannot be used in file names; a document number is used as one.
+const PREFIX_BAD_CHARS = /[\/\\:*?"<>|]/;
+
+// GST state codes: 01 to 38, plus 97 (other territory) and 99 (centre jurisdiction).
+const STATE_CODE_REGEX = /^(0[1-9]|[12][0-9]|3[0-8]|97|99)$/;
+
+/**
+ * Stored settings laid over the defaults, so that a record with fields missing
+ * (for example `{}` from a restored backup) cannot crash the form.
+ * Values the user has saved are kept as they are; only missing ones are filled.
+ */
+const withDefaults = (stored: unknown): CompanySettings => {
+  const source: any = stored && typeof stored === 'object' ? stored : {};
+  const text = (value: unknown, fallback: string): string =>
+    value === undefined || value === null ? fallback : String(value);
+
+  const merged: any = { ...DEFAULT_COMPANY_SETTINGS, ...source };
+  (Object.keys(DEFAULT_COMPANY_SETTINGS) as (keyof CompanySettings)[]).forEach((key) => {
+    if (key !== 'bankDetails') {
+      merged[key] = text(source[key], DEFAULT_COMPANY_SETTINGS[key] as string);
+    }
+  });
+
+  const bank: any =
+    source.bankDetails && typeof source.bankDetails === 'object' ? source.bankDetails : {};
+  merged.bankDetails = { ...DEFAULT_COMPANY_SETTINGS.bankDetails, ...bank };
+  (Object.keys(DEFAULT_COMPANY_SETTINGS.bankDetails) as (keyof CompanySettings['bankDetails'])[]).forEach((key) => {
+    merged.bankDetails[key] = text(bank[key], DEFAULT_COMPANY_SETTINGS.bankDetails[key]);
+  });
+
+  return merged as CompanySettings;
+};
+
+/** A typed counter value as a whole number, or null when it is not one. */
+const parseCounterValue = (typed: string): number | null => {
+  const value = parseAmount(typed);
+  return Number.isSafeInteger(value) ? value : null;
+};
 
 const CompanySettingsScreen = ({ navigation }: any) => {
   const { theme, themeMode } = useTheme();
-  const { accessToken } = useGoogleAuth();
+  const { isAuthenticated, refreshAccessToken } = useGoogleAuth();
   const insets = useSafeAreaInsets();
   const styles = getStyles(theme, insets.bottom);
   const [settings, setSettings] = useState<CompanySettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  // Stops a second save starting from a double tap before `saving` has re-rendered.
+  const savingRef = useRef(false);
+
+  // The prefixes as last SAVED. Invoices and receipts are numbered with these,
+  // not with whatever is typed in the form, so the counters below use these too.
+  const [savedInvoicePrefix, setSavedInvoicePrefix] = useState<string>('');
+  const [savedReceiptPrefix, setSavedReceiptPrefix] = useState<string>('');
 
   // Invoice Counter State
   const [currentCounter, setCurrentCounter] = useState<number>(0);
@@ -38,35 +87,47 @@ const CompanySettingsScreen = ({ navigation }: any) => {
   const [newReceiptCounterValue, setNewReceiptCounterValue] = useState<string>('');
   const [savingReceiptCounter, setSavingReceiptCounter] = useState(false);
 
+  // The prefixes as printed on documents (trimmed; the app's default when none is saved).
+  const invoiceNumberPrefix = InvoiceCounterService.cleanPrefix(savedInvoicePrefix);
+  const receiptNumberPrefix = ReceiptCounterService.cleanPrefix(savedReceiptPrefix);
+  const invoicePrefixUnsaved =
+    !!settings && settings.invoicePrefix.trim() !== savedInvoicePrefix.trim();
+  const receiptPrefixUnsaved =
+    !!settings && settings.receiptPrefix.trim() !== savedReceiptPrefix.trim();
+
   useEffect(() => {
     loadSettings();
   }, []);
 
-  // Load counters when settings change (to get the prefixes)
+  // Load counters for the SAVED prefixes (again after a save changes them)
   useEffect(() => {
-    if (settings?.invoicePrefix) {
-      loadCurrentCounter();
-    }
-    if (settings?.receiptPrefix) {
-      loadCurrentReceiptCounter();
-    }
-  }, [settings?.invoicePrefix, settings?.receiptPrefix]);
+    if (loading) return;
+    loadCurrentCounter();
+    loadCurrentReceiptCounter();
+  }, [loading, savedInvoicePrefix, savedReceiptPrefix]);
 
   const loadSettings = async () => {
     try {
-      const data = await CompanySettingsService.getSettings();
+      // Strict read: if the saved details cannot be read, never show an empty
+      // form here, because saving it would replace the real details with blanks.
+      const data = withDefaults(await CompanySettingsService.getSettingsStrict());
       setSettings(data);
+      setSavedInvoicePrefix(data.invoicePrefix);
+      setSavedReceiptPrefix(data.receiptPrefix);
     } catch (error) {
-      Alert.alert('Error', 'Failed to load company settings');
+      Alert.alert(
+        'Could Not Load Company Details',
+        'Your saved company details could not be read just now. Nothing was changed. Please close the app and open it again.',
+        [{ text: 'OK', onPress: () => navigation.goBack() }]
+      );
     } finally {
       setLoading(false);
     }
   };
 
   const loadCurrentCounter = async () => {
-    if (!settings?.invoicePrefix) return;
     try {
-      const counter = await InvoiceCounterService.getCurrentCounter(settings.invoicePrefix);
+      const counter = await InvoiceCounterService.getCurrentCounter(invoiceNumberPrefix);
       setCurrentCounter(counter);
     } catch (error) {
       console.error('Error loading invoice counter:', error);
@@ -74,78 +135,91 @@ const CompanySettingsScreen = ({ navigation }: any) => {
   };
 
   const loadCurrentReceiptCounter = async () => {
-    if (!settings?.receiptPrefix) return;
     try {
-      const counter = await ReceiptCounterService.getCurrentCounter(settings.receiptPrefix);
+      const counter = await ReceiptCounterService.getCurrentCounter(receiptNumberPrefix);
       setCurrentReceiptCounter(counter);
     } catch (error) {
       console.error('Error loading receipt counter:', error);
     }
   };
 
-  const handleSetCounter = async () => {
-    if (!settings?.invoicePrefix) return;
+  /**
+   * Sets the invoice or receipt counter (last number used) to `requested`,
+   * after telling the user plainly what it will do. Always acts on the SAVED prefix.
+   */
+  const changeCounter = async (kind: CounterKind, requested: number, isReset: boolean) => {
+    const isInvoice = kind === 'invoice';
+    const service = isInvoice ? InvoiceCounterService : ReceiptCounterService;
+    const prefix = isInvoice ? invoiceNumberPrefix : receiptNumberPrefix;
+    const setCurrent = isInvoice ? setCurrentCounter : setCurrentReceiptCounter;
+    const setBusy = isInvoice ? setSavingCounter : setSavingReceiptCounter;
+    const clearInput = isInvoice ? setNewCounterValue : setNewReceiptCounterValue;
+    const reload = isInvoice ? loadCurrentCounter : loadCurrentReceiptCounter;
+    const title = isInvoice ? 'Invoice' : 'Receipt';
 
-    const newValue = parseInt(newCounterValue.trim(), 10);
-    if (isNaN(newValue) || newValue < 0) {
-      Alert.alert('Invalid Value', 'Please enter a valid positive number');
+    if (isInvoice ? invoicePrefixUnsaved : receiptPrefixUnsaved) {
+      Alert.alert(
+        'Save the Prefix First',
+        `The ${kind} prefix typed above has not been saved yet. Numbering can only be changed for the saved prefix ("${prefix}").\n\nTap "Save Settings" first, then come back here.`
+      );
       return;
     }
 
-    Alert.alert(
-      'Confirm Counter Change',
-      `This will set the last used invoice number to ${newValue}.\n\nThe next invoice will be ${settings.invoicePrefix}-${newValue + 1}.\n\nAre you sure?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Confirm',
-          style: 'destructive',
-          onPress: async () => {
-            setSavingCounter(true);
-            try {
-              await InvoiceCounterService.setCounter(settings.invoicePrefix, newValue);
-              setCurrentCounter(newValue);
-              setNewCounterValue('');
-              Alert.alert('Success', `Invoice counter updated. Next invoice will be ${settings.invoicePrefix}-${newValue + 1}`);
-            } catch (error) {
-              Alert.alert('Error', 'Failed to update counter');
-            } finally {
-              setSavingCounter(false);
-            }
-          },
-        },
-      ]
-    );
-  };
-
-  const handleSetReceiptCounter = async () => {
-    if (!settings?.receiptPrefix) return;
-
-    const newValue = parseInt(newReceiptCounterValue.trim(), 10);
-    if (isNaN(newValue) || newValue < 0) {
-      Alert.alert('Invalid Value', 'Please enter a valid positive number');
+    // Read the counter again: the number on screen may be out of date.
+    let current: number;
+    try {
+      current = await service.getCurrentCounter(prefix);
+      setCurrent(current);
+    } catch (error) {
+      Alert.alert('Error', `Could not read the current ${kind} number. Nothing was changed.`);
       return;
     }
 
+    if (isReset && current === 0) {
+      Alert.alert(
+        'Nothing to Reset',
+        `No ${kind} numbers have been used with the prefix "${prefix}" yet. The next ${kind} will be ${prefix}-1.`
+      );
+      return;
+    }
+
+    const reusesNumbers = requested < current;
+    const reused =
+      requested + 1 === current
+        ? `Number ${prefix}-${current} has already been issued and WILL BE ISSUED AGAIN`
+        : `Numbers ${prefix}-${requested + 1} to ${prefix}-${current} have already been issued and WILL BE ISSUED AGAIN`;
+    const message = reusesNumbers
+      ? `The last ${kind} number used with the prefix "${prefix}" is ${current}.\n\n` +
+        `If you continue, the next ${kind} will be ${prefix}-${requested + 1}. ${reused}, so two different ${kind}s will carry the same number.` +
+        (isInvoice ? ' GST rules require every invoice number to be unique within a financial year.' : '') +
+        `\n\nThe usual way to restart numbering for a new financial year is to change the ${kind} prefix instead (for example, add the year to it). A new prefix starts from 1 and repeats nothing.` +
+        '\n\nContinue anyway?'
+      : `This will set the last used ${kind} number to ${requested}.\n\nThe next ${kind} will be ${prefix}-${requested + 1}.\n\nAre you sure?`;
+
     Alert.alert(
-      'Confirm Receipt Counter Change',
-      `This will set the last used receipt number to ${newValue}.\n\nThe next receipt will be ${settings.receiptPrefix}-${newValue + 1}.\n\nAre you sure?`,
+      reusesNumbers ? `${title} Numbers Will Repeat` : `Confirm ${title} Counter Change`,
+      message,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Confirm',
+          text: reusesNumbers ? 'Reuse Numbers' : 'Confirm',
           style: 'destructive',
           onPress: async () => {
-            setSavingReceiptCounter(true);
+            setBusy(true);
             try {
-              await ReceiptCounterService.setCounter(settings.receiptPrefix, newValue);
-              setCurrentReceiptCounter(newValue);
-              setNewReceiptCounterValue('');
-              Alert.alert('Success', `Receipt counter updated. Next receipt will be ${settings.receiptPrefix}-${newValue + 1}`);
+              if (isReset) {
+                await service.resetCounter(prefix, requested);
+              } else {
+                await service.setCounter(prefix, requested);
+                clearInput('');
+              }
+              setCurrent(requested);
+              Alert.alert('Done', `${title} counter updated. Next ${kind}: ${prefix}-${requested + 1}`);
             } catch (error) {
-              Alert.alert('Error', 'Failed to update receipt counter');
+              Alert.alert('Error', `Could not change the ${kind} counter. Check the number shown and try again.`);
+              reload();
             } finally {
-              setSavingReceiptCounter(false);
+              setBusy(false);
             }
           },
         },
@@ -153,111 +227,219 @@ const CompanySettingsScreen = ({ navigation }: any) => {
     );
   };
 
-  const handleResetInvoiceCounter = async () => {
-    if (!settings?.invoicePrefix) return;
-    Alert.alert(
-      'Reset Invoice Counter',
-      `This will reset the invoice counter to 0.\nThe next invoice will be ${settings.invoicePrefix}-1.\n\nAre you sure?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Reset',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await InvoiceCounterService.resetCounter(settings.invoicePrefix, 0);
-              setCurrentCounter(0);
-              Alert.alert('Done', `Invoice counter reset. Next invoice: ${settings.invoicePrefix}-1`);
-            } catch (error) {
-              Alert.alert('Error', 'Failed to reset invoice counter');
-            }
-          },
-        },
-      ]
-    );
+  const handleSetTypedCounter = (kind: CounterKind) => {
+    const newValue = parseCounterValue(kind === 'invoice' ? newCounterValue : newReceiptCounterValue);
+    if (newValue === null) {
+      Alert.alert('Invalid Value', 'Please enter a whole number, 0 or more');
+      return;
+    }
+    changeCounter(kind, newValue, false);
   };
 
-  const handleResetReceiptCounter = async () => {
-    if (!settings?.receiptPrefix) return;
-    Alert.alert(
-      'Reset Receipt Counter',
-      `This will reset the receipt counter to 0.\nThe next receipt will be ${settings.receiptPrefix}-1.\n\nAre you sure?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Reset',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await ReceiptCounterService.resetCounter(settings.receiptPrefix, 0);
-              setCurrentReceiptCounter(0);
-              Alert.alert('Done', `Receipt counter reset. Next receipt: ${settings.receiptPrefix}-1`);
-            } catch (error) {
-              Alert.alert('Error', 'Failed to reset receipt counter');
-            }
-          },
-        },
-      ]
-    );
+  const handleSetCounter = () => handleSetTypedCounter('invoice');
+  const handleSetReceiptCounter = () => handleSetTypedCounter('receipt');
+  const handleResetInvoiceCounter = () => changeCounter('invoice', 0, true);
+  const handleResetReceiptCounter = () => changeCounter('receipt', 0, true);
+
+  /** The example line under a "Set Counter Value" box. */
+  const counterPreview = (typed: string, prefix: string, kind: CounterKind): string => {
+    const value = parseCounterValue(typed);
+    return value === null
+      ? `For example, setting this to 50 means the next ${kind} will be ${prefix}-51`
+      : `Setting this to ${value} means the next ${kind} will be ${prefix}-${value + 1}`;
+  };
+
+  /**
+   * One sentence telling the user what a changed prefix does to numbering,
+   * or null when there is nothing worth saying (no change, or first set-up).
+   */
+  const describePrefixChange = async (
+    kind: CounterKind,
+    savedPrefix: string,
+    newPrefix: string
+  ): Promise<string | null> => {
+    const service = kind === 'invoice' ? InvoiceCounterService : ReceiptCounterService;
+    const oldPrefix = service.cleanPrefix(savedPrefix);
+    if (newPrefix === oldPrefix) return null;
+    try {
+      const lastOld = await service.getCurrentCounter(oldPrefix);
+      if (lastOld === 0) return null;
+      const lastNew = await service.getCurrentCounter(newPrefix);
+      return `The ${kind} prefix changes from "${oldPrefix}" to "${newPrefix}". The last ${kind} was ${oldPrefix}-${lastOld}; the next one will be ${newPrefix}-${lastNew + 1}.`;
+    } catch (error) {
+      return `The ${kind} prefix changes from "${oldPrefix}" to "${newPrefix}". Numbering continues separately for the new prefix.`;
+    }
+  };
+
+  /**
+   * Uploads the backup to Google Drive after a save, when the user has chosen
+   * Google Drive backup with "Sync on Save". Gives the line to add to the result
+   * message ('' when no upload was due). Never throws: the save already succeeded.
+   */
+  const syncAfterSave = async (): Promise<string> => {
+    const failed = '\n\nThe backup could NOT be uploaded to Google Drive';
+    try {
+      if (!isAuthenticated) return '';
+      const [method, autoSyncEnabled] = await Promise.all([
+        BackupService.getBackupMethod(),
+        BackupService.isAutoSyncEnabled(),
+      ]);
+      if (method !== 'google_drive' || !autoSyncEnabled) return '';
+
+      // A fresh token every time: a stored one stops working after about an hour.
+      const token = await refreshAccessToken();
+      if (!token) {
+        return `${failed}: could not connect to your Google account. Open Settings and tap Sync Now.`;
+      }
+
+      const result = await BackupService.syncToGoogleDrive(token);
+      return result.success ? '\n\nBackup uploaded to Google Drive.' : `${failed}. ${result.message}`;
+    } catch (error) {
+      console.error('Error syncing to Google Drive:', error);
+      return `${failed}. Open Settings and tap Sync Now.`;
+    }
+  };
+
+  const performSave = async (toSave: CompanySettings) => {
+    setSaving(true);
+    try {
+      try {
+        await CompanySettingsService.saveSettings(toSave);
+      } catch (error) {
+        Alert.alert('Error', 'Failed to save settings');
+        return;
+      }
+
+      setSettings(toSave);
+      setSavedInvoicePrefix(toSave.invoicePrefix);
+      setSavedReceiptPrefix(toSave.receiptPrefix);
+
+      const syncNote = await syncAfterSave();
+
+      Alert.alert('Success', `Company settings saved successfully${syncNote}`, [
+        { text: 'OK', onPress: () => navigation.goBack() },
+      ]);
+    } finally {
+      setSaving(false);
+      savingRef.current = false;
+    }
   };
 
   const handleSave = async () => {
-    if (!settings) return;
+    if (!settings || savingRef.current) return;
+    savingRef.current = true;
+    // True once the save (or the question before it) has taken over releasing the lock.
+    let handedOver = false;
 
-    // Validation
-    if (!settings.name.trim()) {
-      Alert.alert('Validation Error', 'Company name is required');
-      return;
-    }
-
-    if (!settings.gstin.trim()) {
-      Alert.alert('Validation Error', 'GSTIN is required');
-      return;
-    }
-
-    if (!CompanySettingsService.validateGSTIN(settings.gstin)) {
-      Alert.alert('Validation Error', 'Invalid GSTIN format');
-      return;
-    }
-
-    if (!settings.mobile1.trim()) {
-      Alert.alert('Validation Error', 'At least one mobile number is required');
-      return;
-    }
-
-    if (!settings.bankDetails.accountNumber.trim()) {
-      Alert.alert('Validation Error', 'Bank account number is required');
-      return;
-    }
-
-    if (!CompanySettingsService.validateIFSC(settings.bankDetails.ifscCode)) {
-      Alert.alert('Validation Error', 'Invalid IFSC Code format');
-      return;
-    }
-
-    setSaving(true);
     try {
-      await CompanySettingsService.saveSettings(settings);
-
-      // Check if auto-sync is enabled and sync to Google Drive
-      const autoSyncEnabled = await BackupService.isAutoSyncEnabled();
-      if (autoSyncEnabled && accessToken) {
-        try {
-          await BackupService.syncToGoogleDrive(accessToken);
-          console.log('Company settings synced to Google Drive');
-        } catch (syncError) {
-          console.error('Error syncing to Google Drive:', syncError);
-          // Don't show error to user, just log it
-        }
+      // Validation
+      if (!settings.name.trim()) {
+        Alert.alert('Validation Error', 'Company name is required');
+        return;
       }
 
-      Alert.alert('Success', 'Company settings saved successfully', [
-        { text: 'OK', onPress: () => navigation.goBack() },
-      ]);
-    } catch (error) {
-      Alert.alert('Error', 'Failed to save settings');
+      const stateCode = settings.stateCode.trim();
+      if (!settings.state.trim()) {
+        Alert.alert('Validation Error', 'State is required. It is printed on every invoice.');
+        return;
+      }
+
+      if (!STATE_CODE_REGEX.test(stateCode)) {
+        Alert.alert(
+          'Validation Error',
+          'State Code must be the two-digit GST state code: 01 to 38, 97 or 99 (for example 32 for Kerala).'
+        );
+        return;
+      }
+
+      if (!settings.gstin.trim()) {
+        Alert.alert('Validation Error', 'GSTIN is required');
+        return;
+      }
+
+      if (!CompanySettingsService.validateGSTIN(settings.gstin)) {
+        Alert.alert('Validation Error', 'Invalid GSTIN format');
+        return;
+      }
+
+      if (!settings.mobile1.trim()) {
+        Alert.alert('Validation Error', 'At least one mobile number is required');
+        return;
+      }
+
+      if (!settings.bankDetails.accountNumber.trim()) {
+        Alert.alert('Validation Error', 'Bank account number is required');
+        return;
+      }
+
+      if (!CompanySettingsService.validateIFSC(settings.bankDetails.ifscCode)) {
+        Alert.alert('Validation Error', 'Invalid IFSC Code format');
+        return;
+      }
+
+      // Prefixes are saved without spaces around them. A prefix that is already
+      // saved and has not been edited is not checked for odd characters, so an
+      // existing business is never forced to rename the prefix it is using.
+      const invoicePrefix = settings.invoicePrefix.trim();
+      const receiptPrefix = settings.receiptPrefix.trim();
+
+      if (!invoicePrefix) {
+        Alert.alert('Validation Error', 'Invoice prefix is required (for example INV)');
+        return;
+      }
+
+      if (!receiptPrefix) {
+        Alert.alert('Validation Error', 'Receipt prefix is required (for example REC)');
+        return;
+      }
+
+      if (invoicePrefixUnsaved && PREFIX_BAD_CHARS.test(invoicePrefix)) {
+        Alert.alert('Validation Error', 'Invoice prefix cannot contain any of these characters:\n/ \\ : * ? " < > |');
+        return;
+      }
+
+      if (receiptPrefixUnsaved && PREFIX_BAD_CHARS.test(receiptPrefix)) {
+        Alert.alert('Validation Error', 'Receipt prefix cannot contain any of these characters:\n/ \\ : * ? " < > |');
+        return;
+      }
+
+      const toSave: CompanySettings = { ...settings, invoicePrefix, receiptPrefix };
+
+      // Things worth a second look that do not stop the save.
+      const warnings: string[] = [];
+
+      const gstinStateCode = settings.gstin.slice(0, 2);
+      if (gstinStateCode !== stateCode) {
+        warnings.push(
+          `The GSTIN starts with ${gstinStateCode} but the State Code is ${stateCode}. The first two digits of a GSTIN are normally the state code.`
+        );
+      }
+
+      const invoiceChange = await describePrefixChange('invoice', savedInvoicePrefix, invoicePrefix);
+      if (invoiceChange) warnings.push(invoiceChange);
+      const receiptChange = await describePrefixChange('receipt', savedReceiptPrefix, receiptPrefix);
+      if (receiptChange) warnings.push(receiptChange);
+
+      handedOver = true;
+
+      if (warnings.length > 0) {
+        Alert.alert(
+          'Please Check',
+          `${warnings.join('\n\n')}\n\nSave anyway?`,
+          [
+            { text: 'Go Back', style: 'cancel', onPress: () => { savingRef.current = false; } },
+            { text: 'Save Anyway', onPress: () => { performSave(toSave); } },
+          ],
+          { cancelable: false, onDismiss: () => { savingRef.current = false; } }
+        );
+        return;
+      }
+
+      await performSave(toSave);
     } finally {
-      setSaving(false);
+      if (!handedOver) {
+        savingRef.current = false;
+      }
     }
   };
 
@@ -269,16 +451,8 @@ const CompanySettingsScreen = ({ navigation }: any) => {
 
   const updateNumericField = (field: keyof CompanySettings, value: string) => {
     if (!settings) return;
-    // Allow empty string
-    if (value === '') {
-      setSettings({ ...settings, [field]: '' });
-      return;
-    }
-    // Only allow digits
-    const numericRegex = /^[0-9]+$/;
-    if (numericRegex.test(value)) {
-      setSettings({ ...settings, [field]: value });
-    }
+    // Digits only; anything else typed or pasted (spaces, dashes) is dropped
+    setSettings({ ...settings, [field]: sanitizeDecimalText(value, 0) });
   };
 
   const updatePhoneField = (field: keyof CompanySettings, value: string) => {
@@ -308,28 +482,14 @@ const CompanySettingsScreen = ({ navigation }: any) => {
 
   const updateNumericBankField = (field: keyof CompanySettings['bankDetails'], value: string) => {
     if (!settings) return;
-    // Allow empty string
-    if (value === '') {
-      setSettings({
-        ...settings,
-        bankDetails: {
-          ...settings.bankDetails,
-          [field]: '',
-        },
-      });
-      return;
-    }
-    // Only allow digits
-    const numericRegex = /^[0-9]+$/;
-    if (numericRegex.test(value)) {
-      setSettings({
-        ...settings,
-        bankDetails: {
-          ...settings.bankDetails,
-          [field]: value,
-        },
-      });
-    }
+    // Digits only; anything else typed or pasted (spaces, dashes) is dropped
+    setSettings({
+      ...settings,
+      bankDetails: {
+        ...settings.bankDetails,
+        [field]: sanitizeDecimalText(value, 0),
+      },
+    });
   };
 
   if (loading) {
@@ -554,7 +714,7 @@ const CompanySettingsScreen = ({ navigation }: any) => {
             placeholderTextColor={theme.text.light}
           />
           <Text style={styles.hint}>
-            This prefix will be added to all invoice numbers (e.g., KTMVS-101)
+            This prefix will be added to all invoice numbers (e.g., KTMVS-101). Each prefix has its own numbering: a new prefix starts from 1.
           </Text>
 
           <Text style={styles.label}>Receipt Prefix *</Text>
@@ -567,7 +727,7 @@ const CompanySettingsScreen = ({ navigation }: any) => {
             placeholderTextColor={theme.text.light}
           />
           <Text style={styles.hint}>
-            This prefix will be added to all receipts (e.g., REC-101)
+            This prefix will be added to all receipts (e.g., REC-101). Each prefix has its own numbering: a new prefix starts from 1.
           </Text>
         </View>
 
@@ -580,11 +740,16 @@ const CompanySettingsScreen = ({ navigation }: any) => {
               <Text style={styles.counterLabel}>Current Counter</Text>
               <Text style={styles.counterValue}>{currentCounter}</Text>
               <Text style={styles.counterHint}>
-                Last used: {settings.invoicePrefix}-{currentCounter}
+                Last used: {currentCounter > 0 ? `${invoiceNumberPrefix}-${currentCounter}` : 'none yet'}
               </Text>
               <Text style={styles.counterHint}>
-                Next invoice: {settings.invoicePrefix}-{currentCounter + 1}
+                Next invoice: {invoiceNumberPrefix}-{currentCounter + 1}
               </Text>
+              {invoicePrefixUnsaved && (
+                <Text style={styles.counterHint}>
+                  The prefix typed above is not saved yet. This is the numbering for the saved prefix.
+                </Text>
+              )}
             </View>
           </View>
 
@@ -597,9 +762,10 @@ const CompanySettingsScreen = ({ navigation }: any) => {
               <TextInput
                 style={styles.counterInput}
                 value={newCounterValue}
-                onChangeText={setNewCounterValue}
+                onChangeText={(text) => setNewCounterValue(sanitizeDecimalText(text, 0))}
                 placeholder="e.g., 100"
                 keyboardType="number-pad"
+                maxLength={9}
                 placeholderTextColor={theme.text.light}
               />
               <TouchableOpacity
@@ -615,7 +781,7 @@ const CompanySettingsScreen = ({ navigation }: any) => {
               </TouchableOpacity>
             </View>
             <Text style={styles.warningText}>
-              ⚠️ Be careful! Setting this to {newCounterValue || '50'} means the next invoice will be {settings.invoicePrefix}-{(parseInt(newCounterValue, 10) || 50) + 1}
+              ⚠️ Be careful! {counterPreview(newCounterValue, invoiceNumberPrefix, 'invoice')}
             </Text>
           </View>
 
@@ -636,11 +802,16 @@ const CompanySettingsScreen = ({ navigation }: any) => {
               <Text style={styles.counterLabel}>Current Counter</Text>
               <Text style={styles.counterValue}>{currentReceiptCounter}</Text>
               <Text style={styles.counterHint}>
-                Last used: {settings.receiptPrefix}-{currentReceiptCounter}
+                Last used: {currentReceiptCounter > 0 ? `${receiptNumberPrefix}-${currentReceiptCounter}` : 'none yet'}
               </Text>
               <Text style={styles.counterHint}>
-                Next receipt: {settings.receiptPrefix}-{currentReceiptCounter + 1}
+                Next receipt: {receiptNumberPrefix}-{currentReceiptCounter + 1}
               </Text>
+              {receiptPrefixUnsaved && (
+                <Text style={styles.counterHint}>
+                  The prefix typed above is not saved yet. This is the numbering for the saved prefix.
+                </Text>
+              )}
             </View>
           </View>
 
@@ -653,9 +824,10 @@ const CompanySettingsScreen = ({ navigation }: any) => {
               <TextInput
                 style={styles.counterInput}
                 value={newReceiptCounterValue}
-                onChangeText={setNewReceiptCounterValue}
+                onChangeText={(text) => setNewReceiptCounterValue(sanitizeDecimalText(text, 0))}
                 placeholder="e.g., 100"
                 keyboardType="number-pad"
+                maxLength={9}
                 placeholderTextColor={theme.text.light}
               />
               <TouchableOpacity
@@ -671,7 +843,7 @@ const CompanySettingsScreen = ({ navigation }: any) => {
               </TouchableOpacity>
             </View>
             <Text style={styles.warningText}>
-              ⚠️ Be careful! Setting this to {newReceiptCounterValue || '50'} means the next receipt will be {settings.receiptPrefix}-{(parseInt(newReceiptCounterValue, 10) || 50) + 1}
+              ⚠️ Be careful! {counterPreview(newReceiptCounterValue, receiptNumberPrefix, 'receipt')}
             </Text>
           </View>
 

@@ -12,16 +12,27 @@ const convert = (n: number): string => {
   return convert(Math.floor(n / 10000000)) + ' Crore' + (n % 10000000 !== 0 ? ' ' + convert(n % 10000000) : '');
 };
 
+/**
+ * Amount in words, Indian style: 1234.5 -> "One Thousand Two Hundred Thirty Four Rupees and Fifty Paise Only".
+ * Works in whole paise so 10.999 becomes "Eleven Rupees Only" (never "One Hundred Paise").
+ * Anything that is not a real amount (NaN, text, infinity) gives "Zero Rupees Only".
+ */
 export const numberToWords = (num: number): string => {
-  if (num === 0) return 'Zero Rupees Only';
+  const value = Number(num);
+  if (!Number.isFinite(value)) return 'Zero Rupees Only';
 
-  const rupees = Math.floor(num);
-  const paise = Math.round((num - rupees) * 100);
+  const totalPaise = Math.round(Math.abs(value) * 100);
+  if (totalPaise === 0) return 'Zero Rupees Only';
 
-  let result = convert(rupees) + ' Rupees';
-  if (paise > 0) {
-    result += ' and ' + convert(paise) + ' Paise';
+  const rupees = Math.floor(totalPaise / 100);
+  const paise = totalPaise % 100;
+
+  const parts: string[] = [];
+  if (rupees > 0) {
+    parts.push(convert(rupees) + (rupees === 1 ? ' Rupee' : ' Rupees'));
   }
-  return result + ' Only';
+  if (paise > 0) {
+    parts.push(convert(paise) + ' Paise');
+  }
+  return (value < 0 ? 'Minus ' : '') + parts.join(' and ') + ' Only';
 };
-

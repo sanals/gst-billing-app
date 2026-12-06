@@ -1,10 +1,29 @@
 require('dotenv').config();
+const { withGradleProperties } = require('expo/config-plugins');
+
+// Invoices, receipts, products and settings live in AsyncStorage. On Android its
+// database stops accepting writes at 6 MB unless this Gradle property raises the
+// ceiling. android/ is generated (and gitignored), so the property is set here to
+// survive every `expo prebuild`.
+const ASYNC_STORAGE_SIZE_MB = '50';
+const withAsyncStorageSize = (config) =>
+  withGradleProperties(config, (cfg) => {
+    cfg.modResults = cfg.modResults.filter(
+      (item) => !(item.type === 'property' && item.key === 'AsyncStorage_db_size_in_MB')
+    );
+    cfg.modResults.push({
+      type: 'property',
+      key: 'AsyncStorage_db_size_in_MB',
+      value: ASYNC_STORAGE_SIZE_MB,
+    });
+    return cfg;
+  });
 
 module.exports = {
   expo: {
     name: "GST Billing App",
     slug: "gst_billing",
-    version: "1.0.0",
+    version: "1.1.0",
     orientation: "portrait",
     icon: "./assets/icon.png",
     userInterfaceStyle: "light",
@@ -23,6 +42,7 @@ module.exports = {
     },
     android: {
       package: "com.gstbilling.app",
+      versionCode: 2,
       permissions: [
         "READ_EXTERNAL_STORAGE",
         "WRITE_EXTERNAL_STORAGE"
@@ -42,6 +62,7 @@ module.exports = {
       favicon: "./assets/favicon.png"
     },
     plugins: [
+      withAsyncStorageSize,
       "expo-document-picker",
       [
         "@react-native-google-signin/google-signin",

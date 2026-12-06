@@ -1,26 +1,45 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { CompanySettings, DEFAULT_COMPANY_SETTINGS } from '../types/company';
-import { BackupService } from './BackupService';
+import { isPlainObject, readJsonStrict } from './SafeStore';
 
 const COMPANY_SETTINGS_KEY = '@company_settings';
 
 export class CompanySettingsService {
+  /** Fills every missing field (including the nested bank details) from the defaults. */
+  private static complete(stored: unknown): CompanySettings {
+    const data = (stored && typeof stored === 'object' ? stored : {}) as Partial<CompanySettings>;
+    return {
+      ...DEFAULT_COMPANY_SETTINGS,
+      ...data,
+      bankDetails: {
+        ...DEFAULT_COMPANY_SETTINGS.bankDetails,
+        ...(data.bankDetails && typeof data.bankDetails === 'object' ? data.bankDetails : {}),
+      },
+    };
+  }
+
   /**
-   * Get company settings from storage
-   * Returns default settings if not found
+   * Get company settings from storage, for showing on screen.
+   * Returns default (blank) settings if none are saved or they cannot be read.
+   * Every field is always present.
    */
   static async getSettings(): Promise<CompanySettings> {
     try {
       const data = await AsyncStorage.getItem(COMPANY_SETTINGS_KEY);
-      if (data) {
-        return JSON.parse(data);
-      }
-      // Return default settings if not found
-      return DEFAULT_COMPANY_SETTINGS;
+      return this.complete(data ? JSON.parse(data) : null);
     } catch (error) {
       console.error('Error loading company settings:', error);
-      return DEFAULT_COMPANY_SETTINGS;
+      return this.complete(null);
     }
+  }
+
+  /**
+   * Company settings for printing a document. THROWS if they cannot be read, so an
+   * invoice is never printed with blank company details because of a failed read.
+   */
+  static async getSettingsStrict(): Promise<CompanySettings> {
+    const stored = await readJsonStrict<unknown>(COMPANY_SETTINGS_KEY, null, isPlainObject);
+    return this.complete(stored);
   }
 
   /**
@@ -30,9 +49,6 @@ export class CompanySettingsService {
     try {
       await AsyncStorage.setItem(COMPANY_SETTINGS_KEY, JSON.stringify(settings));
       console.log('Company settings saved successfully');
-      
-      // Update backup metadata to include company settings change
-      await BackupService.updateBackupMetadata();
     } catch (error) {
       console.error('Error saving company settings:', error);
       throw error;
@@ -56,7 +72,7 @@ export class CompanySettingsService {
    * Get default settings without loading from storage
    */
   static getDefaultSettings(): CompanySettings {
-    return { ...DEFAULT_COMPANY_SETTINGS };
+    return this.complete(null);
   }
 
   /**

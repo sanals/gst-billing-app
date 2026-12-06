@@ -5,15 +5,77 @@ import { Invoice } from '../types/invoice';
 import { Receipt } from '../types/receipt';
 import { CompanySettings, DEFAULT_COMPANY_SETTINGS } from '../types/company';
 import { numberToWords } from '../utils/numberToWords';
-import { BackupService } from './BackupService';
 import { LOGO_BASE64, QRCODE_BASE64, SEAL_BASE64 } from '../constants/assets';
+
+/** Text typed by the user must not be read as HTML ("A & B", "<5kg") inside the PDF. */
+export const esc = (value: unknown): string =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+/** "1234.50" for any value; old records can lack a field. */
+const money = (value: unknown): string => {
+  const n = Number(value);
+  return (Number.isFinite(n) ? n : 0).toFixed(2);
+};
+
+/** Company settings with every field present, so a missing one never crashes a PDF. */
+const completeCompany = (settings: CompanySettings | null): CompanySettings => ({
+  ...DEFAULT_COMPANY_SETTINGS,
+  ...(settings || {}),
+  bankDetails: {
+    ...DEFAULT_COMPANY_SETTINGS.bankDetails,
+    ...((settings && settings.bankDetails) || {}),
+  },
+});
+
+const pad2 = (n: number): string => String(n).padStart(2, '0');
+
+/** The part of a PDF file name that comes from the document number: "KTM-12" -> "KTM_12". */
+export const documentFileBase = (fullNumber: string): string =>
+  String(fullNumber ?? '').replace(/[^a-zA-Z0-9]/g, '_');
+
+/**
+ * Copies a freshly printed PDF into `folder` as "<number>_<YYYY-MM-DD>.pdf".
+ * Never overwrites: a second PDF for the same number on the same day gets "_r2", "_r3"...
+ * THROWS if the copy fails (the old code silently handed back the temporary file,
+ * which Android deletes later).
+ */
+const storePdf = async (tempUri: string, folder: string, fullNumber: string): Promise<string> => {
+  const dir = `${FileSystem.documentDirectory}${folder}/`;
+  const dirInfo = await FileSystem.getInfoAsync(dir);
+  if (!dirInfo.exists) {
+    await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
+  }
+  const now = new Date();
+  const date = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+  const base = `${documentFileBase(fullNumber)}_${date}`;
+  let savedPath = `${dir}${base}.pdf`;
+  for (let n = 2; (await FileSystem.getInfoAsync(savedPath)).exists; n++) {
+    savedPath = `${dir}${base}_r${n}.pdf`;
+  }
+  await FileSystem.copyAsync({ from: tempUri, to: savedPath });
+  return savedPath;
+};
+
+/**
+ * Splits a stored PDF file name back into its parts.
+ * "KTM_12_2026-04-02_r2.pdf" -> { base: "KTM_12", date: "2026-04-02" }. Null for other files.
+ */
+export const parseDocumentFileName = (fileName: string): { base: string; date: string } | null => {
+  const match = /^(.+)_(\d{4}-\d{2}-\d{2})(?:_r\d+)?\.pdf$/i.exec(fileName);
+  return match ? { base: match[1], date: match[2] } : null;
+};
 
 export class PDFService {
   static async generateInvoicePDF(invoice: Invoice, companySettings: CompanySettings | null = null): Promise<string> {
     console.log('PDFService: Starting invoice PDF generation');
     console.log('PDFService: Invoice has', invoice.items.length, 'items');
 
-    const company = companySettings || DEFAULT_COMPANY_SETTINGS;
+    const company = completeCompany(companySettings);
 
     // Use pre-embedded base64 images (generated from assets at build time)
     const logoBase64 = LOGO_BASE64;
@@ -268,14 +330,14 @@ export class PDFService {
               ${logoBase64 ? `<img src="${logoBase64}" alt="Company Logo" class="logo" />` : ''}
             </div>
             <div class="header-center">
-              <div class="company-name">${company.name}</div>
+              <div class="company-name">${esc(company.name)}</div>
               <div class="company-details">
-                ${company.address1}<br/>
-                ${company.address2}, ${company.city}-${company.pincode}<br/>
-                Mobile: ${company.mobile1}${company.mobile2 ? ', ' + company.mobile2 : ''}
-                ${company.officePhone ? ' | Office: ' + company.officePhone : ''}<br/>
-                Email: ${company.email}<br/>
-                <span class="gstin">GSTIN/UIN: ${company.gstin}</span>
+                ${esc(company.address1)}<br/>
+                ${esc(company.address2)}, ${esc(company.city)}-${esc(company.pincode)}<br/>
+                Mobile: ${esc(company.mobile1)}${company.mobile2 ? ', ' + esc(company.mobile2) : ''}
+                ${company.officePhone ? ' | Office: ' + esc(company.officePhone) : ''}<br/>
+                Email: ${esc(company.email)}<br/>
+                <span class="gstin">GSTIN/UIN: ${esc(company.gstin)}</span>
               </div>
             </div>
             <div class="header-right"></div>
@@ -284,20 +346,20 @@ export class PDFService {
           <div class="invoice-header">
             <div>
               <div class="invoice-title">TAX INVOICE</div>
-              <div><strong>${invoice.fullInvoiceNumber}</strong></div>
-              <div>Date: ${invoice.date}</div>
+              <div><strong>${esc(invoice.fullInvoiceNumber)}</strong></div>
+              <div>Date: ${esc(invoice.date)}</div>
             </div>
             <div class="state-info">
-              <div><strong>State:</strong> ${invoice.state}</div>
-              <div><strong>Code:</strong> ${invoice.stateCode}</div>
+              <div><strong>State:</strong> ${esc(invoice.state)}</div>
+              <div><strong>Code:</strong> ${esc(invoice.stateCode)}</div>
             </div>
           </div>
 
           <div class="customer-details">
             <div class="customer-label">Bill To:</div>
-            <div class="customer-name">${invoice.outletName}</div>
-            ${invoice.outletAddress ? invoice.outletAddress.split('\n').map(line => line.trim()).filter(line => line).map(line => `<div>${line}</div>`).join('') : ''}
-            ${invoice.customerGSTNo ? `<div><strong>GST NO:</strong> ${invoice.customerGSTNo}</div>` : ''}
+            <div class="customer-name">${esc(invoice.outletName)}</div>
+            ${invoice.outletAddress ? invoice.outletAddress.split('\n').map(line => line.trim()).filter(line => line).map(line => `<div>${esc(line)}</div>`).join('') : ''}
+            ${invoice.customerGSTNo ? `<div><strong>GST NO:</strong> ${esc(invoice.customerGSTNo)}</div>` : ''}
           </div>
 
           <table>
@@ -316,18 +378,18 @@ export class PDFService {
               </tr>
             </thead>
             <tbody>
-              ${invoice.items.map((item, index) => `
+              ${(invoice.items || []).map((item, index) => `
                 <tr>
                   <td>${index + 1}</td>
-                  <td class="left">${item.product.name}</td>
-                  <td>${item.product.hsnCode}</td>
-                  <td><strong>${item.rotPercent}%</strong></td>
-                  <td>${item.actualQuantity}</td>
-                  <td><strong>${item.billedQuantity}</strong></td>
-                  <td class="right">₹${item.unitPrice.toFixed(2)}</td>
-                  <td class="right">₹${item.cgstAmount.toFixed(2)}</td>
-                  <td class="right">₹${item.sgstAmount.toFixed(2)}</td>
-                  <td class="right"><strong>₹${item.totalAmount.toFixed(2)}</strong></td>
+                  <td class="left">${esc(item.product.name)}</td>
+                  <td>${esc(item.product.hsnCode)}</td>
+                  <td><strong>${esc(item.rotPercent)}%</strong></td>
+                  <td>${esc(item.actualQuantity)}</td>
+                  <td><strong>${esc(item.billedQuantity)}</strong></td>
+                  <td class="right">₹${money(item.unitPrice)}</td>
+                  <td class="right">₹${money(item.cgstAmount)}</td>
+                  <td class="right">₹${money(item.sgstAmount)}</td>
+                  <td class="right"><strong>₹${money(item.totalAmount)}</strong></td>
                 </tr>
               `).join('')}
             </tbody>
@@ -342,35 +404,35 @@ export class PDFService {
             <table class="totals-table">
               <tr>
                 <td class="left">Subtotal (Taxable Amount):</td>
-                <td class="right"><strong>₹${invoice.subtotal.toFixed(2)}</strong></td>
+                <td class="right"><strong>₹${money(invoice.subtotal)}</strong></td>
               </tr>
               ${invoice.discountType !== 'none' && invoice.discountAmount > 0 ? `
               <tr class="discount-row">
-                <td class="left">Discount (${invoice.discountType === 'flat' ? '₹' + invoice.discountValue : invoice.discountValue + '%'}):</td>
-                <td class="right"><strong>-₹${invoice.discountAmount.toFixed(2)}</strong></td>
+                <td class="left">Discount (${invoice.discountType === 'flat' ? '₹' + esc(invoice.discountValue) : esc(invoice.discountValue) + '%'}):</td>
+                <td class="right"><strong>-₹${money(invoice.discountAmount)}</strong></td>
               </tr>
               <tr>
                 <td class="left">After Discount:</td>
-                <td class="right"><strong>₹${invoice.subtotalAfterDiscount.toFixed(2)}</strong></td>
+                <td class="right"><strong>₹${money(invoice.subtotalAfterDiscount)}</strong></td>
               </tr>
               ` : ''}
               <tr>
                 <td class="left">Total CGST:</td>
-                <td class="right"><strong>₹${invoice.totalCGST.toFixed(2)}</strong></td>
+                <td class="right"><strong>₹${money(invoice.totalCGST)}</strong></td>
               </tr>
               <tr>
                 <td class="left">Total SGST:</td>
-                <td class="right"><strong>₹${invoice.totalSGST.toFixed(2)}</strong></td>
+                <td class="right"><strong>₹${money(invoice.totalSGST)}</strong></td>
               </tr>
               ${invoice.roundOff !== 0 ? `
               <tr class="${invoice.roundOff > 0 ? 'roundoff-positive' : 'roundoff-negative'}">
                 <td class="left">Round Off:</td>
-                <td class="right"><strong>${invoice.roundOff > 0 ? '+' : ''}₹${invoice.roundOff.toFixed(2)}</strong></td>
+                <td class="right"><strong>${invoice.roundOff > 0 ? '+' : ''}₹${money(invoice.roundOff)}</strong></td>
               </tr>
               ` : ''}
               <tr class="grand-total-row">
                 <td class="left">GRAND TOTAL:</td>
-                <td class="right">₹${invoice.grandTotal.toFixed(2)}</td>
+                <td class="right">₹${money(invoice.grandTotal)}</td>
               </tr>
             </table>
           </div>
@@ -382,15 +444,15 @@ export class PDFService {
               </div>
               <div class="bank-right">
                 <div class="bank-title">Company's Bank Details:</div>
-                <div class="bank-row"><strong>A/c Holder's Name:</strong> ${company.bankDetails.accountHolder}</div>
-                <div class="bank-row"><strong>Bank Name:</strong> ${company.bankDetails.bankName}</div>
-                <div class="bank-row"><strong>A/c No.:</strong> ${company.bankDetails.accountNumber}</div>
-                <div class="bank-row"><strong>Branch & IFSC Code:</strong> ${company.bankDetails.branch} & ${company.bankDetails.ifscCode}</div>
+                <div class="bank-row"><strong>A/c Holder's Name:</strong> ${esc(company.bankDetails.accountHolder)}</div>
+                <div class="bank-row"><strong>Bank Name:</strong> ${esc(company.bankDetails.bankName)}</div>
+                <div class="bank-row"><strong>A/c No.:</strong> ${esc(company.bankDetails.accountNumber)}</div>
+                <div class="bank-row"><strong>Branch & IFSC Code:</strong> ${esc(company.bankDetails.branch)} & ${esc(company.bankDetails.ifscCode)}</div>
               </div>
             </div>
             <div class="signature-section">
               <div class="for-company">
-                For ${company.name}
+                For ${esc(company.name)}
                 ${sealBase64 ? `<div class="seal-container"><img src="${sealBase64}" alt="Seal" class="seal" /></div>` : ''}
               </div>
               <div class="signature-line"></div>
@@ -433,43 +495,9 @@ export class PDFService {
    * @returns Path to saved PDF file
    */
   static async savePDF(tempUri: string, invoiceNumber: string): Promise<string> {
-    try {
-      // Create invoices directory if it doesn't exist
-      const invoicesDir = `${FileSystem.documentDirectory}invoices/`;
-      const dirInfo = await FileSystem.getInfoAsync(invoicesDir);
-
-      if (!dirInfo.exists) {
-        await FileSystem.makeDirectoryAsync(invoicesDir, { intermediates: true });
-        console.log('PDFService: Created invoices directory');
-      }
-
-      // Generate filename: InvoiceNumber_YYYY-MM-DD.pdf
-      const date = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
-      const fileName = `${invoiceNumber.replace(/[^a-zA-Z0-9]/g, '_')}_${date}.pdf`;
-      const savedPath = `${invoicesDir}${fileName}`;
-
-      // Copy from temp location to permanent location
-      await FileSystem.copyAsync({
-        from: tempUri,
-        to: savedPath,
-      });
-
-      console.log('PDFService: PDF saved successfully to:', savedPath);
-
-      // Update backup metadata after saving PDF
-      try {
-        await BackupService.updateBackupMetadata();
-      } catch (error) {
-        console.log('Failed to update backup metadata:', error);
-        // Don't fail PDF generation if backup metadata update fails
-      }
-
-      return savedPath;
-    } catch (error) {
-      console.error('PDFService: Error saving PDF:', error);
-      // Return original temp URI if save fails
-      return tempUri;
-    }
+    const savedPath = await storePdf(tempUri, 'invoices', invoiceNumber);
+    console.log('PDFService: PDF saved successfully to:', savedPath);
+    return savedPath;
   }
 
   /**
@@ -554,11 +582,11 @@ export class PDFService {
   static async generateReceiptPDF(receipt: Receipt, companySettings: CompanySettings | null = null): Promise<string> {
     console.log('PDFService: Starting receipt PDF generation');
 
-    const company = companySettings || DEFAULT_COMPANY_SETTINGS;
+    const company = completeCompany(companySettings);
     const sealBase64 = SEAL_BASE64;
 
     // Format date for display (DD/MM/YYYY)
-    const dateParts = receipt.date.split('/');
+    const dateParts = String(receipt.date || '').split('/');
     const day = dateParts[0] || '';
     const month = dateParts[1] || '';
     const year = dateParts[2] || '';
@@ -697,9 +725,9 @@ export class PDFService {
         </head>
         <body>
           <div class="header">
-            <div class="company-name">${company.name}</div>
+            <div class="company-name">${esc(company.name)}</div>
             <div class="company-details">
-              ${company.city}, Ph. ${company.mobile1}${company.officePhone ? ', ' + company.officePhone : ''}
+              ${esc(company.city)}, Ph. ${esc(company.mobile1)}${company.officePhone ? ', ' + esc(company.officePhone) : ''}
             </div>
             <div class="title">RECEIPT VOUCHER</div>
           </div>
@@ -707,13 +735,13 @@ export class PDFService {
           <div class="divider"></div>
 
           <div class="info-row">
-            <div>No. ${receipt.fullReceiptNumber}</div>
+            <div>No. ${esc(receipt.fullReceiptNumber)}</div>
             <div class="date-boxes">
-              ${day.split('').map(d => `<div class="date-box">${d}</div>`).join('')}
+              ${day.split('').map(d => `<div class="date-box">${esc(d)}</div>`).join('')}
               <div class="date-box">/</div>
-              ${month.split('').map(d => `<div class="date-box">${d}</div>`).join('')}
+              ${month.split('').map(d => `<div class="date-box">${esc(d)}</div>`).join('')}
               <div class="date-box">/</div>
-              ${year.split('').map(d => `<div class="date-box">${d}</div>`).join('')}
+              ${year.split('').map(d => `<div class="date-box">${esc(d)}</div>`).join('')}
             </div>
           </div>
 
@@ -721,21 +749,21 @@ export class PDFService {
           <table>
             <tr>
               <td class="col-label">Mode of Payment</td>
-              <td>${receipt.paymentMode}</td>
+              <td>${esc(receipt.paymentMode)}</td>
             </tr>
             <tr>
               <td class="col-label">Cash / Bank / Cheque</td>
-              <td>${paymentModeText}</td>
+              <td>${esc(paymentModeText)}</td>
             </tr>
             ${receipt.paymentMode === 'CHEQUE' ? `
             <tr>
               <td class="col-label">Cheque Date</td>
-              <td>${receipt.chequeDate || '-'}</td>
+              <td>${esc(receipt.chequeDate || '-')}</td>
             </tr>
             ` : ''}
             <tr>
               <td class="col-label">Amount in Words</td>
-              <td style="text-transform: capitalize;">${receipt.amountInWords}</td>
+              <td style="text-transform: capitalize;">${esc(receipt.amountInWords)}</td>
             </tr>
           </table>
 
@@ -744,13 +772,13 @@ export class PDFService {
             <tr>
               <td class="footer-cell" style="width: 60%; border-top: none; border-right: 1px solid #000;">
                 <div style="font-size: 10px; font-weight: bold; margin-bottom: 5px;">PAYEE:</div>
-                <div class="payee-name">${receipt.payeeName}</div>
-                ${receipt.payeeAddress ? `<div style="font-size: 11px; color: #444; margin-top: 2px;">${receipt.payeeAddress.split('\n').map(line => line.trim()).filter(line => line).join(', ')}</div>` : ''}
+                <div class="payee-name">${esc(receipt.payeeName)}</div>
+                ${receipt.payeeAddress ? `<div style="font-size: 11px; color: #444; margin-top: 2px;">${esc(receipt.payeeAddress.split('\n').map(line => line.trim()).filter(line => line).join(', '))}</div>` : ''}
               </td>
               <td class="footer-cell" style="width: 40%; border-top: none; vertical-align: middle;">
                 <div style="font-size: 10px; font-weight: bold;">AMOUNT:</div>
                 <div class="amount-wrapper">
-                  <span class="rupee-symbol">₹</span> <span class="amount-value">${receipt.amount.toFixed(2)}</span>
+                  <span class="rupee-symbol">₹</span> <span class="amount-value">${money(receipt.amount)}</span>
                 </div>
               </td>
             </tr>
@@ -758,7 +786,7 @@ export class PDFService {
               <td class="footer-cell" style="border-right: 1px solid #000;">
                 <div style="font-size: 10px; font-weight: bold; margin-bottom: 5px;">BALANCE AMOUNT</div>
                 <div class="amount-wrapper">
-                  <span class="rupee-symbol">₹</span> <span class="amount-value">${receipt.balanceAmount.toFixed(2)}</span>
+                  <span class="rupee-symbol">₹</span> <span class="amount-value">${money(receipt.balanceAmount)}</span>
                 </div>
               </td>
               <td class="signature-cell">
@@ -795,35 +823,11 @@ export class PDFService {
    * Saves Receipt PDF to permanent storage in the app's document directory
    */
   static async saveReceiptPDF(tempUri: string, receiptNumber: string): Promise<string> {
-    try {
-      // Create receipts directory if it doesn't exist
-      const receiptsDir = `${FileSystem.documentDirectory}receipts/`;
-      const dirInfo = await FileSystem.getInfoAsync(receiptsDir);
-
-      if (!dirInfo.exists) {
-        await FileSystem.makeDirectoryAsync(receiptsDir, { intermediates: true });
-        console.log('PDFService: Created receipts directory');
-      }
-
-      // Generate filename: ReceiptNumber_YYYY-MM-DD.pdf
-      const date = new Date().toISOString().split('T')[0];
-      const fileName = `${receiptNumber.replace(/[^a-zA-Z0-9]/g, '_')}_${date}.pdf`;
-      const savedPath = `${receiptsDir}${fileName}`;
-
-      // Copy from temp location to permanent location
-      await FileSystem.copyAsync({
-        from: tempUri,
-        to: savedPath,
-      });
-
-      console.log('PDFService: Receipt PDF saved successfully to:', savedPath);
-
-      return savedPath;
-    } catch (error) {
-      console.error('PDFService: Error saving receipt PDF:', error);
-      return tempUri;
-    }
+    const savedPath = await storePdf(tempUri, 'receipts', receiptNumber);
+    console.log('PDFService: Receipt PDF saved successfully to:', savedPath);
+    return savedPath;
   }
+
   /**
    * Gets list of saved receipt PDFs
    */

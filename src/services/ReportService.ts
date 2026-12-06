@@ -4,6 +4,7 @@
 import { Receipt } from '../types/receipt';
 import { ReceiptStorageService } from './ReceiptStorageService';
 import { CompanySettingsService } from './CompanySettingsService';
+import { esc } from './PDFService';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -63,7 +64,7 @@ export class ReportService {
         endDate: Date,
         filterType: 'today' | 'date' | 'month' | 'custom'
     ): ReceiptSummary {
-        const totalAmount = receipts.reduce((sum, r) => sum + r.amount, 0);
+        const totalAmount = receipts.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
 
         return {
             startDate,
@@ -119,9 +120,9 @@ export class ReportService {
         const receiptRows = summary.receipts.map((r, index) => `
             <tr>
                 <td style="padding: 8px; border-bottom: 1px solid #eee;">${index + 1}</td>
-                <td style="padding: 8px; border-bottom: 1px solid #eee;">${r.fullReceiptNumber}</td>
-                <td style="padding: 8px; border-bottom: 1px solid #eee;">${r.payeeName}</td>
-                <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: right;">₹${r.amount.toFixed(2)}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #eee;">${esc(r.fullReceiptNumber)}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #eee;">${esc(r.payeeName)}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: right;">₹${Number(r.amount || 0).toFixed(2)}</td>
                 <td style="padding: 8px; border-bottom: 1px solid #eee;">${new Date(r.createdAt).toLocaleDateString('en-IN')}</td>
             </tr>
         `).join('');
@@ -203,7 +204,7 @@ export class ReportService {
         </head>
         <body>
             <div class="header">
-                <div class="company-name">${companyName}</div>
+                <div class="company-name">${esc(companyName)}</div>
                 <div class="report-title">Receipt Summary Report</div>
                 <div class="date-range">${dateRangeLabel}</div>
             </div>
@@ -372,7 +373,7 @@ export class InvoiceReportService {
         filterType: 'today' | 'date' | 'month' | 'custom'
     ): InvoiceSummary {
         // Calculate total amount (using grandTotal from invoice)
-        const totalAmount = invoices.reduce((sum, inv) => sum + inv.grandTotal, 0);
+        const totalAmount = invoices.reduce((sum, inv) => sum + (Number(inv.grandTotal) || 0), 0);
 
         return {
             startDate,
@@ -405,10 +406,10 @@ export class InvoiceReportService {
         const invoiceRows = summary.invoices.map((inv, index) => `
             <tr>
                 <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center;">${index + 1}</td>
-                <td style="padding: 8px; border-bottom: 1px solid #eee;">${inv.fullInvoiceNumber}</td>
-                <td style="padding: 8px; border-bottom: 1px solid #eee;">${inv.date}</td>
-                <td style="padding: 8px; border-bottom: 1px solid #eee;">${inv.outletName}</td>
-                <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: right;">₹${inv.grandTotal.toFixed(2)}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #eee;">${esc(inv.fullInvoiceNumber)}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #eee;">${esc(inv.date)}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #eee;">${esc(inv.outletName)}</td>
+                <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: right;">₹${Number(inv.grandTotal || 0).toFixed(2)}</td>
             </tr>
         `).join('');
 
@@ -488,7 +489,7 @@ export class InvoiceReportService {
         </head>
         <body>
             <div class="header">
-                <div class="company-name">${companyName}</div>
+                <div class="company-name">${esc(companyName)}</div>
                 <div class="report-title">Invoice Summary Report</div>
                 <div class="date-range">${dateRangeLabel}</div>
             </div>

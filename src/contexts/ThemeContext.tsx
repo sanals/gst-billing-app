@@ -59,20 +59,34 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   };
 
   const setThemeMode = async (mode: ThemeMode) => {
+    // Change the screen first, so the choice works even if it cannot be saved.
+    setThemeModeState(mode);
+    // When manually setting theme, disable system theme
+    setUseSystemThemeState(false);
     try {
-      await AsyncStorage.setItem(THEME_STORAGE_KEY, mode);
-      setThemeModeState(mode);
-      // When manually setting theme, disable system theme
-      await setUseSystemTheme(false);
+      await AsyncStorage.multiSet([
+        [THEME_STORAGE_KEY, mode],
+        [USE_SYSTEM_THEME_KEY, 'false'],
+      ]);
     } catch (error) {
       console.error('Error saving theme:', error);
     }
   };
 
   const setUseSystemTheme = async (use: boolean) => {
+    setUseSystemThemeState(use);
     try {
-      await AsyncStorage.setItem(USE_SYSTEM_THEME_KEY, use.toString());
-      setUseSystemThemeState(use);
+      if (use) {
+        await AsyncStorage.setItem(USE_SYSTEM_THEME_KEY, 'true');
+      } else {
+        // While following the system, `themeMode` mirrors what is on screen but was
+        // never saved. Save it together with the switch, or the next start would
+        // fall back to an older (or no) saved choice and show the wrong theme.
+        await AsyncStorage.multiSet([
+          [USE_SYSTEM_THEME_KEY, 'false'],
+          [THEME_STORAGE_KEY, themeMode],
+        ]);
+      }
     } catch (error) {
       console.error('Error saving system theme preference:', error);
     }

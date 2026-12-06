@@ -24,4 +24,7 @@ export interface Receipt {
 
     // Timestamps
     createdAt: string;
+
+    /** File name of this receipt's PDF in the receipts folder (receipts saved by newer app versions). */
+    pdfFileName?: string;
 }

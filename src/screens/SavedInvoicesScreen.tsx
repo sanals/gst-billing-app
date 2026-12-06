@@ -22,17 +22,18 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { RootStackParamList } from '../navigation/AppNavigator';
 import DateTimePicker from '@react-native-community/datetimepicker';
+import { Invoice } from '../types/invoice';
+import { InvoiceStorageService } from '../services/InvoiceStorageService';
+import { StockService } from '../services/StockService';
+import { CompanySettingsService } from '../services/CompanySettingsService';
+import { linkFilesToRecords, SavedDocument } from '../services/SavedDocuments';
 
 type SavedInvoicesScreenProps = {
   navigation: StackNavigationProp<RootStackParamList, 'SavedInvoices'>;
 };
 
-interface SavedInvoice {
-  uri: string;
-  name: string;
-  size?: number;
-  modificationTime?: number;
-}
+/** A PDF in the invoices folder and/or the stored invoice it belongs to. */
+type SavedInvoice = SavedDocument<Invoice>;
 
 type FilterType = 'today' | 'date' | 'month' | 'custom';
 
@@ -43,6 +44,7 @@ export default function SavedInvoicesScreen({ navigation }: SavedInvoicesScreenP
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [sharing, setSharing] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null); // entry being deleted or re-created
   const [searchQuery, setSearchQuery] = useState('');
 
   // Summary modal state
@@ -65,36 +67,28 @@ export default function SavedInvoicesScreen({ navigation }: SavedInvoicesScreenP
 
   const loadInvoices = async () => {
     try {
-      const savedInvoices = await PDFService.getSavedInvoices();
-      const invoiceList: SavedInvoice[] = savedInvoices.map((info) => {
-        const fileName = info.uri.split('/').pop() || 'Unknown';
-        const baseName = fileName.replace('.pdf', '');
-
-        let displayName = baseName;
-
-        // Handle Summary files differently
-        if (baseName.startsWith('Summary_')) {
-          // New format: Summary_Jan-2026_timestamp.pdf or Summary_2026-01-25_timestamp.pdf
-          // Remove timestamp (last underscore-number part)
-          const withoutTimestamp = baseName.replace(/_\d+$/, '');
-          // Replace underscores with spaces and clean up
-          displayName = withoutTimestamp.replace(/_/g, ' ').replace(' to ', ' to ');
-        } else {
-          // Regular invoices: InvoiceNumber_YYYY-MM-DD.pdf
-          // Split by underscore, remove the last part (date.pdf), and join the rest with dashes
-          const parts = baseName.split('_');
-          const invoiceParts = parts.slice(0, -1); // All parts except the date
-          displayName = invoiceParts.join('-') || baseName;
-        }
-
-        return {
-          uri: info.uri,
-          name: displayName,
-          size: info.exists ? info.size : 0,
-          modificationTime: info.exists ? info.modificationTime : 0,
-        };
-      });
-      setInvoices(invoiceList);
+      const files = await PDFService.getSavedInvoices();
+      let records: Invoice[] = [];
+      try {
+        records = await InvoiceStorageService.getAllInvoices();
+      } catch (error) {
+        console.error('Error loading invoice records:', error);
+        Alert.alert(
+          'Error',
+          'The saved invoice records could not be read. The PDF files are listed, but deleting is limited until this works. Please close the app and try again.'
+        );
+      }
+      setInvoices(
+        linkFilesToRecords(
+          files.map((info) => ({
+            uri: info.uri,
+            size: info.exists ? info.size : 0,
+            modificationTime: info.exists ? info.modificationTime : 0,
+          })),
+          records,
+          (invoice) => invoice.fullInvoiceNumber
+        )
+      );
     } catch (error) {
       console.error('Error loading invoices:', error);
       Alert.alert('Error', 'Failed to load saved invoices');
@@ -195,28 +189,110 @@ export default function SavedInvoicesScreen({ navigation }: SavedInvoicesScreenP
     }
   };
 
-  const handleDelete = (uri: string, name: string) => {
+  /** Removes only the PDF file. The sale (if any) stays in summaries and stock is untouched. */
+  const deletePdfOnly = async (item: SavedInvoice) => {
+    if (!item.uri) return;
+    setBusyKey(item.key);
+    try {
+      await PDFService.deletePDF(item.uri);
+      if (item.record && item.record.pdfFileName) {
+        await InvoiceStorageService.saveInvoice({ ...item.record, pdfFileName: undefined });
+      }
+      await loadInvoices();
+    } catch (error) {
+      console.error('Error deleting invoice PDF:', error);
+      Alert.alert('Error', 'Failed to delete the PDF');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  /**
+   * Cancels the sale: puts the quantities back into stock, removes the invoice record
+   * (so summaries no longer count it) and deletes the PDF. The number is not reused.
+   */
+  const deleteSale = async (item: SavedInvoice) => {
+    const record = item.record;
+    if (!record) return;
+    setBusyKey(item.key);
+    try {
+      // Old records have no flag: their stock was deducted when they were saved.
+      if (record.stockDeducted !== false) {
+        await StockService.restoreStockForInvoice(record.items || []);
+        // Mark it first, so a failure in the next step cannot return the stock twice.
+        await InvoiceStorageService.saveInvoice({ ...record, stockDeducted: false });
+      }
+      await InvoiceStorageService.deleteInvoice(record.id);
+      if (item.uri) {
+        await PDFService.deletePDF(item.uri).catch((error) =>
+          console.error('Sale deleted but the PDF file could not be removed:', error)
+        );
+      }
+      await loadInvoices();
+      Alert.alert('Deleted', `Invoice ${item.name} was deleted and its items were put back into stock.`);
+    } catch (error) {
+      console.error('Error deleting invoice:', error);
+      await loadInvoices();
+      Alert.alert(
+        'Error',
+        `Invoice ${item.name} could not be deleted completely. Please check it in the list and try again.`
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDelete = (item: SavedInvoice) => {
+    if (item.kind === 'summary' || !item.record) {
+      Alert.alert(
+        item.kind === 'summary' ? 'Delete Summary' : 'Delete Invoice PDF',
+        item.kind === 'summary'
+          ? `Delete ${item.name}?`
+          : `No sale record is stored for ${item.name}, so only the PDF file will be deleted. Summaries and stock are not changed.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Delete', style: 'destructive', onPress: () => deletePdfOnly(item) },
+        ]
+      );
+      return;
+    }
+
+    const saleText =
+      'DELETE SALE: the invoice is removed from sales summaries and its items go back into stock. ' +
+      'Its number is not used again.';
+    if (!item.uri) {
+      Alert.alert(`Delete ${item.name}?`, saleText, [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Delete sale', style: 'destructive', onPress: () => deleteSale(item) },
+      ]);
+      return;
+    }
     Alert.alert(
-      'Delete Invoice',
-      `Are you sure you want to delete ${name}?`,
+      `Delete ${item.name}?`,
+      `${saleText}\n\nPDF ONLY: just the PDF file is removed to free space. The sale stays in summaries and stock is not changed.`,
       [
         { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            try {
-              await PDFService.deletePDF(uri);
-              Alert.alert('Success', 'Invoice deleted successfully');
-              loadInvoices(); // Reload the list
-            } catch (error) {
-              console.error('Error deleting invoice:', error);
-              Alert.alert('Error', 'Failed to delete invoice');
-            }
-          },
-        },
+        { text: 'PDF only', onPress: () => deletePdfOnly(item) },
+        { text: 'Delete sale', style: 'destructive', onPress: () => deleteSale(item) },
       ]
     );
+  };
+
+  /** Makes the PDF again from the stored invoice (after a restore, or after "PDF only"). */
+  const handleCreatePdf = async (item: SavedInvoice) => {
+    if (!item.record || busyKey) return;
+    setBusyKey(item.key);
+    try {
+      const settings = await CompanySettingsService.getSettingsStrict();
+      const path = await PDFService.generateInvoicePDF(item.record, settings);
+      await InvoiceStorageService.saveInvoice({ ...item.record, pdfFileName: path.split('/').pop() });
+      await loadInvoices();
+    } catch (error) {
+      console.error('Error creating invoice PDF:', error);
+      Alert.alert('Error', 'The PDF could not be created. Please try again.');
+    } finally {
+      setBusyKey(null);
+    }
   };
 
   const handleGenerateSummary = async () => {
@@ -563,7 +639,11 @@ export default function SavedInvoicesScreen({ navigation }: SavedInvoicesScreenP
       {(() => {
         const filteredInvoices = invoices.filter((inv) => {
           if (!searchQuery.trim()) return true;
-          return inv.name.toLowerCase().includes(searchQuery.toLowerCase());
+          const q = searchQuery.trim().toLowerCase();
+          return (
+            inv.name.toLowerCase().includes(q) ||
+            (inv.record?.outletName || '').toLowerCase().includes(q)
+          );
         });
 
         if (invoices.length === 0) {
@@ -586,44 +666,73 @@ export default function SavedInvoicesScreen({ navigation }: SavedInvoicesScreenP
         return (
           <FlatList
             data={filteredInvoices}
-            keyExtractor={(item) => item.uri}
+            keyExtractor={(item) => item.key}
             refreshControl={
               <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />
             }
-            renderItem={({ item }) => (
-              <View style={styles.invoiceCard}>
-                <View style={styles.invoiceInfo}>
-                  <Text style={styles.invoiceName}>{item.name}</Text>
-                  <Text style={styles.invoiceDate}>{formatDate(item.modificationTime)}</Text>
-                  <Text style={styles.invoiceSize}>{formatFileSize(item.size)}</Text>
-                </View>
-                <View style={styles.actionButtons}>
-                  <TouchableOpacity
-                    style={[styles.actionButton, styles.previewButton]}
-                    onPress={() => handlePreview(item.uri)}
-                  >
-                    <Text style={styles.actionButtonText}>Preview</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.actionButton, styles.shareButton]}
-                    onPress={() => handleShare(item.uri, item.name)}
-                    disabled={sharing === item.uri}
-                  >
-                    {sharing === item.uri ? (
-                      <ActivityIndicator size="small" color="#fff" />
-                    ) : (
-                      <Text style={styles.actionButtonText}>Share</Text>
+            renderItem={({ item }) => {
+              const uri = item.uri;
+              const busy = busyKey === item.key;
+              return (
+                <View style={styles.invoiceCard}>
+                  <View style={styles.invoiceInfo}>
+                    <Text style={styles.invoiceName}>{item.name}</Text>
+                    {item.record && (
+                      <Text style={styles.invoiceDate}>
+                        {item.record.outletName}  •  ₹{Number(item.record.grandTotal || 0).toFixed(2)}
+                      </Text>
                     )}
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.actionButton, styles.deleteButton]}
-                    onPress={() => handleDelete(item.uri, item.name)}
-                  >
-                    <Text style={styles.actionButtonText}>Delete</Text>
-                  </TouchableOpacity>
+                    <Text style={styles.invoiceDate}>{formatDate(item.modificationTime)}</Text>
+                    <Text style={styles.invoiceSize}>
+                      {uri ? formatFileSize(item.size) : 'No PDF on this phone'}
+                    </Text>
+                  </View>
+                  <View style={styles.actionButtons}>
+                    {uri ? (
+                      <>
+                        <TouchableOpacity
+                          style={[styles.actionButton, styles.previewButton]}
+                          onPress={() => handlePreview(uri)}
+                          disabled={busy}
+                        >
+                          <Text style={styles.actionButtonText}>Preview</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.actionButton, styles.shareButton]}
+                          onPress={() => handleShare(uri, item.name)}
+                          disabled={busy || sharing === uri}
+                        >
+                          {sharing === uri ? (
+                            <ActivityIndicator size="small" color="#fff" />
+                          ) : (
+                            <Text style={styles.actionButtonText}>Share</Text>
+                          )}
+                        </TouchableOpacity>
+                      </>
+                    ) : (
+                      <TouchableOpacity
+                        style={[styles.actionButton, styles.previewButton]}
+                        onPress={() => handleCreatePdf(item)}
+                        disabled={busy}
+                      >
+                        {busy ? (
+                          <ActivityIndicator size="small" color="#fff" />
+                        ) : (
+                          <Text style={styles.actionButtonText}>Create PDF</Text>
+                        )}
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity
+                      style={[styles.actionButton, styles.deleteButton]}
+                      onPress={() => handleDelete(item)}
+                      disabled={busy}
+                    >
+                      <Text style={styles.actionButtonText}>Delete</Text>
+                    </TouchableOpacity>
+                  </View>
                 </View>
-              </View>
-            )}
+              );
+            }}
             contentContainerStyle={styles.listContent}
             ListEmptyComponent={
               <Text style={styles.noResultsText}>No invoices match your search</Text>

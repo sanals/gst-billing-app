@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -25,6 +25,25 @@ import { OutletService } from '../services/OutletService';
 import { Outlet } from '../types/outlet';
 import { calculateLineItem, calculateInvoiceTotals, validateDiscount } from '../utils/calculations';
 import { StockService } from '../services/StockService';
+import { InvoiceStorageService } from '../services/InvoiceStorageService';
+import { parseAmount, parseAmountOr, sanitizeDecimalText } from '../utils/numberInput';
+import { formatDateDMY } from '../utils/date';
+import { confirm } from '../utils/confirm';
+
+/**
+ * What the user has typed into the three number boxes of one invoice line.
+ * The boxes show this TEXT, never a number turned back into text: that lost the
+ * decimal point while typing (12.75 became 1275).
+ */
+type ItemDraft = {
+  actual: string;
+  billed: string;
+  price: string;
+  /** True once the user typed a Billed Qty of their own; until then it follows Actual Qty. */
+  billedEdited: boolean;
+};
+
+const EMPTY_DRAFT: ItemDraft = { actual: '', billed: '', price: '', billedEdited: false };
 
 const CreateInvoiceScreen = ({ navigation }: any) => {
   const { theme, themeMode } = useTheme();
@@ -33,6 +52,8 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
   // Product & Items
   const [products, setProducts] = useState<Product[]>([]);
   const [invoiceItems, setInvoiceItems] = useState<InvoiceItem[]>([]);
+  const [drafts, setDrafts] = useState<Record<string, ItemDraft>>({});
+  const generatingRef = useRef(false); // blocks a second tap on Generate Invoice
 
   // Customer Details
   const [selectedOutlet, setSelectedOutlet] = useState<Outlet | null>(null);
@@ -81,17 +102,26 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
     React.useCallback(() => {
       loadOutlets();
       loadProducts();
-    }, [])
+      loadNextInvoiceNumber();
+    }, [companySettings?.invoicePrefix])
   );
 
   const loadOutlets = async () => {
-    const data = await OutletService.getOutlets();
-    setOutlets(data);
+    try {
+      setOutlets(await OutletService.getOutlets());
+    } catch (error) {
+      console.error('CreateInvoice: could not load outlets', error);
+      Alert.alert('Error', 'Could not load the saved outlets. Please close the app and try again.');
+    }
   };
 
   const loadProducts = async () => {
-    const data = await StorageService.getProducts();
-    setProducts(data);
+    try {
+      setProducts(await StorageService.getProducts());
+    } catch (error) {
+      console.error('CreateInvoice: could not load products', error);
+      Alert.alert('Error', 'Could not load the saved products. Please close the app and try again.');
+    }
   };
 
   const loadCompanySettings = async () => {
@@ -99,10 +129,17 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
     setCompanySettings(settings);
   };
 
+  const invoicePrefix = InvoiceCounterService.cleanPrefix(companySettings?.invoicePrefix);
+
   const loadNextInvoiceNumber = async () => {
-    const prefix = companySettings?.invoicePrefix || 'INV';
-    const { fullNumber } = await InvoiceCounterService.getNextInvoiceNumber(prefix);
+    const { fullNumber } = await InvoiceCounterService.getNextInvoiceNumber(invoicePrefix);
     setNextAutoNumber(fullNumber);
+  };
+
+  /** Stock as stored right now (the copy inside an invoice line can be older). */
+  const liveStock = (item: InvoiceItem): number | undefined => {
+    const current = products.find((p) => p.id === item.product.id);
+    return current ? current.stock : item.product.stock;
   };
 
   // Filter products based on search
@@ -134,110 +171,73 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
       return;
     }
 
+    const itemId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const basePrice = Number(product.basePrice);
+    const startPrice = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : 0;
     const newItem: InvoiceItem = {
-      id: Date.now().toString(),
+      id: itemId,
       product,
       actualQuantity: 0,
-      billedQuantity: 0,
-      unitPrice: product.basePrice,
-      rotPercent: product.gstRate, // Rate of Tax (GST percentage) for display
-      taxableAmount: 0,
-      cgstAmount: 0,
-      sgstAmount: 0,
-      totalAmount: 0,
+      ...calculateLineItem(product, 0, startPrice),
     };
     setInvoiceItems([...invoiceItems, newItem]);
+    setDrafts((d) => ({
+      ...d,
+      [itemId]: { ...EMPTY_DRAFT, price: startPrice > 0 ? String(startPrice) : '' },
+    }));
     setShowProductPicker(false);
+    setProductSearch('');
   };
 
   const updateQuantity = (itemId: string, field: 'actualQuantity' | 'billedQuantity', value: string) => {
-    // Allow empty string for clearing, but validate when there's input
-    if (value === '' || value === '.') {
-      setInvoiceItems(items =>
-        items.map(item => {
-          if (item.id !== itemId) return item;
-          const updated = { ...item, [field]: 0 };
-          if (field === 'billedQuantity') {
-            const calculated = calculateLineItem(item.product, 0, item.unitPrice);
-            return { ...updated, ...calculated };
-          }
-          return updated;
-        })
-      );
-      return;
-    }
+    const text = sanitizeDecimalText(value, 3);
+    const qty = parseAmountOr(text, 0);
+    const current = drafts[itemId] || EMPTY_DRAFT;
 
-    // Validate: only allow numbers and one decimal point
-    const numericRegex = /^[0-9]*\.?[0-9]*$/;
-    if (!numericRegex.test(value)) {
-      return; // Don't update if invalid
-    }
+    // Billed Qty follows Actual Qty until the user types a Billed Qty of their own.
+    // (It used to be copied only while Billed was 0, i.e. only the first keystroke:
+    // typing 25 billed 2.)
+    const followActual = field === 'actualQuantity' && !current.billedEdited;
+    const billedChanges = field === 'billedQuantity' || followActual;
 
-    const qty = parseFloat(value);
-    // Prevent negative values
-    if (isNaN(qty) || qty < 0) {
-      return;
-    }
+    setDrafts((d) => {
+      const draft = d[itemId] || EMPTY_DRAFT;
+      const next: ItemDraft =
+        field === 'actualQuantity'
+          ? { ...draft, actual: text, billed: followActual ? text : draft.billed }
+          : { ...draft, billed: text, billedEdited: text !== '' };
+      return { ...d, [itemId]: next };
+    });
 
     setInvoiceItems(items =>
       items.map(item => {
         if (item.id !== itemId) return item;
-
-        const updated = { ...item, [field]: qty };
-
-        // Auto-populate billedQuantity from actualQuantity when billedQuantity is 0 or empty
-        if (field === 'actualQuantity' && item.billedQuantity === 0) {
-          updated.billedQuantity = qty;
-          const calculated = calculateLineItem(item.product, qty, item.unitPrice);
-          return { ...updated, ...calculated };
-        }
-
-        if (field === 'billedQuantity') {
-          const calculated = calculateLineItem(item.product, qty, item.unitPrice);
-          return { ...updated, ...calculated };
-        }
-        return updated;
+        const updated = field === 'actualQuantity' ? { ...item, actualQuantity: qty } : item;
+        if (!billedChanges) return updated;
+        return { ...updated, ...calculateLineItem(item.product, qty, item.unitPrice) };
       })
     );
   };
 
   const updateUnitPrice = (itemId: string, value: string) => {
-    // Allow empty string for clearing, but validate when there's input
-    if (value === '' || value === '.') {
-      setInvoiceItems(items =>
-        items.map(item => {
-          if (item.id !== itemId) return item;
-          const calculated = calculateLineItem(item.product, item.billedQuantity, 0);
-          return { ...item, ...calculated }; // calculateLineItem already includes unitPrice
-        })
-      );
-      return;
-    }
+    const text = sanitizeDecimalText(value, 4);
+    const price = parseAmountOr(text, 0);
 
-    // Validate: only allow numbers and one decimal point
-    const numericRegex = /^[0-9]*\.?[0-9]*$/;
-    if (!numericRegex.test(value)) {
-      return; // Don't update if invalid
-    }
-
-    const price = parseFloat(value);
-    // Prevent negative values
-    if (isNaN(price) || price < 0) {
-      return;
-    }
-
+    setDrafts((d) => ({ ...d, [itemId]: { ...(d[itemId] || EMPTY_DRAFT), price: text } }));
     setInvoiceItems(items =>
       items.map(item => {
         if (item.id !== itemId) return item;
-
-        const calculated = calculateLineItem(item.product, item.billedQuantity, price);
-        return { ...item, ...calculated }; // calculateLineItem already includes unitPrice
+        return { ...item, ...calculateLineItem(item.product, item.billedQuantity, price) };
       })
     );
   };
 
   const removeItem = (itemId: string) => {
     setInvoiceItems(items => items.filter(item => item.id !== itemId));
+    setDrafts((d) => {
+      const { [itemId]: _removed, ...rest } = d;
+      return rest;
+    });
   };
 
   const selectOutlet = (outlet: Outlet) => {
@@ -250,6 +250,24 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
   };
 
   const handleGenerateInvoice = async () => {
+    if (generatingRef.current) return;
+    generatingRef.current = true;
+    try {
+      await prepareInvoice();
+    } catch (error) {
+      console.error('CreateInvoice: could not prepare invoice', error);
+      Alert.alert(
+        'Error',
+        error instanceof Error && error.message
+          ? error.message
+          : 'Could not prepare the invoice. Please try again.'
+      );
+    } finally {
+      generatingRef.current = false;
+    }
+  };
+
+  const prepareInvoice = async () => {
     // Validation
     if (!selectedOutlet) {
       Alert.alert('Error', 'Please select an outlet');
@@ -259,9 +277,20 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
       Alert.alert('Error', 'Please add at least one product');
       return;
     }
-    if (invoiceItems.some(item => item.billedQuantity === 0)) {
+    if (invoiceItems.some(item => !(item.billedQuantity > 0))) {
       Alert.alert('Error', 'Please enter quantity for all items');
       return;
+    }
+    const freeItems = invoiceItems.filter(item => !(item.unitPrice > 0));
+    if (freeItems.length > 0) {
+      const names = freeItems.map(item => item.product.name).join(', ');
+      const goOn = await confirm(
+        'Price is ₹0',
+        `No price is entered for: ${names}. Bill ${freeItems.length === 1 ? 'it' : 'them'} at ₹0?`,
+        'Bill at ₹0',
+        'Enter price'
+      );
+      if (!goOn) return;
     }
 
     // Validate stock availability
@@ -276,7 +305,9 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
     }
 
     // Validate discount
-    const discountVal = parseFloat(discountValue) || 0;
+    const typedDiscount = discountValue.trim();
+    const discountVal =
+      discountType === 'none' || typedDiscount === '' ? 0 : parseAmount(typedDiscount);
     const tempTotals = calculateInvoiceTotals({
       items: invoiceItems,
       discountType: 'none',
@@ -298,61 +329,75 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
       enableRoundOff,
     });
 
-    // Get invoice number - DON'T reserve yet, just preview the next number
-    // The actual reservation happens in InvoicePreviewScreen after successful PDF generation
-    const invoicePrefix = companySettings?.invoicePrefix || 'INV';
+    // Get invoice number - DON'T reserve yet, just preview the next number.
+    // InvoicePreviewScreen checks it again and records it as used when the invoice is saved.
     let number: string;
     let fullNumber: string;
     let isManualNumber = false;
 
-    if (useManualNumber && manualInvoiceNumber.trim()) {
-      // Use manual invoice number
-      const manualNum = parseInt(manualInvoiceNumber.trim(), 10);
+    if (useManualNumber) {
+      const typedNumber = manualInvoiceNumber.trim();
+      const manualNum = /^\d+$/.test(typedNumber) ? parseInt(typedNumber, 10) : NaN;
       if (isNaN(manualNum) || manualNum <= 0) {
-        Alert.alert('Invalid Invoice Number', 'Please enter a valid positive number');
+        Alert.alert(
+          'Invalid Invoice Number',
+          'Please enter the invoice number as a whole number above 0, or turn off "Use Manual Number".'
+        );
         return;
       }
       number = manualNum.toString();
       fullNumber = `${invoicePrefix}-${manualNum}`;
       isManualNumber = true;
+
+      // A manual number can repeat one that already exists: say so before going on.
+      const existing = await InvoiceStorageService.findByFullNumber(fullNumber);
+      if (existing.length > 0) {
+        const first = existing[0];
+        const goOn = await confirm(
+          'Number Already Used',
+          `Invoice ${fullNumber} already exists (${Number.isNaN(Date.parse(first.createdAt)) ? first.date : formatDateDMY(new Date(first.createdAt))}, ${first.outletName}, ₹${first.grandTotal}).\n\n` +
+          'If this new invoice replaces it, delete the old one from Saved Invoices afterwards so the sale is not counted twice.',
+          'Use this number'
+        );
+        if (!goOn) return;
+      }
     } else {
       // Preview next auto number (without reserving - prevents skipping on failure)
-      const preview = await InvoiceCounterService.getNextInvoiceNumber(invoicePrefix);
+      const preview = await InvoiceCounterService.getNextInvoiceNumberStrict(invoicePrefix);
       number = preview.number;
       fullNumber = preview.fullNumber;
     }
 
+    const now = new Date();
     navigation.navigate('InvoicePreview', {
       invoice: {
-        id: Date.now().toString(),
+        id: `${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
         invoiceNumber: number,
         invoicePrefix,
         fullInvoiceNumber: fullNumber,
-        date: new Date().toLocaleDateString(),
+        date: formatDateDMY(now),
         outletName: selectedOutlet.name,
         outletAddress: selectedOutlet.address,
         customerGSTNo: selectedOutlet.gstNo || undefined,
         state: companySettings?.state || 'Kerala',
-        stateCode: companySettings?.stateCode || '22',
+        stateCode: companySettings?.stateCode || '32',
         items: invoiceItems,
         discountType,
         discountValue: discountVal,
         ...totals,
-        createdAt: new Date().toISOString(),
+        createdAt: now.toISOString(),
       },
       isManualNumber, // Pass flag to preview screen
       manualNumberValue: isManualNumber ? parseInt(number, 10) : undefined,
     });
-
-    // Reset manual number input after navigation
-    setManualInvoiceNumber('');
-    setUseManualNumber(false);
+    // The manual number stays as typed: if the user comes back to correct something,
+    // the invoice must not silently switch to the automatic number.
   };
 
   const totals = calculateInvoiceTotals({
     items: invoiceItems,
     discountType,
-    discountValue: parseFloat(discountValue) || 0,
+    discountValue: discountType === 'none' ? 0 : parseAmountOr(discountValue, 0),
     enableRoundOff,
   });
 
@@ -432,11 +477,11 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
               <View style={styles.manualNumberInput}>
                 <Text style={styles.inputLabel}>Enter Invoice Number (without prefix)</Text>
                 <View style={styles.manualNumberInputRow}>
-                  <Text style={styles.prefixText}>{companySettings?.invoicePrefix || 'INV'}-</Text>
+                  <Text style={styles.prefixText}>{invoicePrefix}-</Text>
                   <TextInput
                     style={styles.numberInput}
                     value={manualInvoiceNumber}
-                    onChangeText={setManualInvoiceNumber}
+                    onChangeText={(val) => setManualInvoiceNumber(sanitizeDecimalText(val, 0))}
                     placeholder="e.g., 50"
                     placeholderTextColor={theme.text.light}
                     keyboardType="number-pad"
@@ -494,15 +539,15 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
                 <Text style={[
                   styles.stockText,
                   {
-                    color: StockService.isOutOfStock(item.product.stock)
+                    color: StockService.isOutOfStock(liveStock(item))
                       ? theme.error
-                      : StockService.isLowStock(item.product.stock, 10)
+                      : StockService.isLowStock(liveStock(item), 10)
                         ? theme.warning || '#FF9800'
                         : theme.text.secondary
                   }
                 ]}>
-                  Available Stock: {item.product.stock ?? 0} {item.product.unit}
-                  {item.billedQuantity > (item.product.stock ?? 0) && (
+                  Available Stock: {liveStock(item) ?? 0} {item.product.unit}
+                  {item.billedQuantity > (liveStock(item) ?? 0) && (
                     <Text style={{ color: theme.error, fontWeight: '700' }}>
                       {' '}(Insufficient!)
                     </Text>
@@ -515,9 +560,10 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
                   <Text style={styles.inputLabel}>Actual Qty</Text>
                   <TextInput
                     style={styles.smallInput}
-                    value={item.actualQuantity.toString()}
+                    value={drafts[item.id]?.actual ?? ''}
                     onChangeText={(val) => updateQuantity(item.id, 'actualQuantity', val)}
                     keyboardType="decimal-pad"
+                    placeholder="0"
                     placeholderTextColor={theme.text.light}
                   />
                 </View>
@@ -525,9 +571,10 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
                   <Text style={styles.inputLabel}>Billed Qty *</Text>
                   <TextInput
                     style={styles.smallInput}
-                    value={item.billedQuantity.toString()}
+                    value={drafts[item.id]?.billed ?? ''}
                     onChangeText={(val) => updateQuantity(item.id, 'billedQuantity', val)}
                     keyboardType="decimal-pad"
+                    placeholder="0"
                     placeholderTextColor={theme.text.light}
                   />
                 </View>
@@ -535,7 +582,7 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
                   <Text style={styles.inputLabel}>Unit Price</Text>
                   <TextInput
                     style={styles.smallInput}
-                    value={item.unitPrice > 0 ? item.unitPrice.toString() : ''}
+                    value={drafts[item.id]?.price ?? ''}
                     onChangeText={(val) => updateUnitPrice(item.id, val)}
                     keyboardType="decimal-pad"
                     placeholder="0"
@@ -594,13 +641,13 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
                 </TouchableOpacity>
                 <TouchableOpacity
                   style={[styles.discountTypeButton, discountType === 'flat' && styles.discountTypeButtonActive]}
-                  onPress={() => setDiscountType('flat')}
+                  onPress={() => { setDiscountType('flat'); setDiscountValue(''); }}
                 >
                   <Text style={[styles.discountTypeText, discountType === 'flat' && styles.discountTypeTextActive]}>₹ Flat</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
                   style={[styles.discountTypeButton, discountType === 'percent' && styles.discountTypeButtonActive]}
-                  onPress={() => setDiscountType('percent')}
+                  onPress={() => { setDiscountType('percent'); setDiscountValue(''); }}
                 >
                   <Text style={[styles.discountTypeText, discountType === 'percent' && styles.discountTypeTextActive]}>% Percent</Text>
                 </TouchableOpacity>
@@ -610,7 +657,7 @@ const CreateInvoiceScreen = ({ navigation }: any) => {
                 <TextInput
                   style={styles.discountInput}
                   value={discountValue}
-                  onChangeText={setDiscountValue}
+                  onChangeText={(val) => setDiscountValue(sanitizeDecimalText(val, 2))}
                   placeholder={discountType === 'flat' ? 'Enter amount' : 'Enter percentage'}
                   placeholderTextColor={theme.text.light}
                   keyboardType="decimal-pad"

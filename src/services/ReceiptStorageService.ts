@@ -1,81 +1,57 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Receipt } from '../types/receipt';
+import { RecordStore } from './SafeStore';
 
-const RECEIPTS_STORAGE_KEY = '@receipts';
+/**
+ * Receipt records. One storage row per receipt (see SafeStore.RecordStore), so saving
+ * a receipt can never overwrite the others. The old single list under '@receipts'
+ * is moved over automatically the first time this is used.
+ */
+const store = new RecordStore<Receipt>('@receipt:', '@receipts', 'Receipts');
 
 export class ReceiptStorageService {
     /**
-     * Save a new receipt
+     * Save a receipt. Saving the same receipt (same id) again replaces it, so a
+     * retry after a failed step never creates a second copy.
      */
     static async saveReceipt(receipt: Receipt): Promise<void> {
-        try {
-            const receipts = await this.getAllReceipts();
-            receipts.push(receipt);
-            await AsyncStorage.setItem(RECEIPTS_STORAGE_KEY, JSON.stringify(receipts));
-            console.log('Receipt saved:', receipt.fullReceiptNumber);
-        } catch (error) {
-            console.error('Error saving receipt:', error);
-            throw error;
-        }
+        await store.put(receipt);
+        console.log('Receipt saved:', receipt.fullReceiptNumber);
     }
 
     /**
-     * Get all receipts
+     * Get all receipts, oldest first.
+     * THROWS if storage cannot be read: callers must not treat a failure as "no receipts".
      */
     static async getAllReceipts(): Promise<Receipt[]> {
-        try {
-            const data = await AsyncStorage.getItem(RECEIPTS_STORAGE_KEY);
-            if (data) {
-                return JSON.parse(data);
-            }
-            return [];
-        } catch (error) {
-            console.error('Error getting receipts:', error);
-            return [];
-        }
+        return store.getAll();
     }
 
-    /**
-     * Get a receipt by ID
-     */
     static async getReceiptById(id: string): Promise<Receipt | null> {
-        try {
-            const receipts = await this.getAllReceipts();
-            return receipts.find(r => r.id === id) || null;
-        } catch (error) {
-            console.error('Error getting receipt by ID:', error);
-            return null;
-        }
+        return store.getById(id);
     }
 
-    /**
-     * Delete a receipt by ID
-     */
+    /** Receipts that carry this full number (normally one; more only if a number was reused). */
+    static async findByFullNumber(fullReceiptNumber: string): Promise<Receipt[]> {
+        const wanted = fullReceiptNumber.trim().toLowerCase();
+        const receipts = await store.getAll();
+        return receipts.filter(r => String(r.fullReceiptNumber || '').trim().toLowerCase() === wanted);
+    }
+
     static async deleteReceipt(id: string): Promise<void> {
-        try {
-            const receipts = await this.getAllReceipts();
-            const filtered = receipts.filter(r => r.id !== id);
-            await AsyncStorage.setItem(RECEIPTS_STORAGE_KEY, JSON.stringify(filtered));
-            console.log('Receipt deleted:', id);
-        } catch (error) {
-            console.error('Error deleting receipt:', error);
-            throw error;
-        }
+        await store.remove(id);
+        console.log('Receipt deleted:', id);
+    }
+
+    /** Adds receipts that are not on this phone yet (used when restoring a backup). */
+    static async addMissingReceipts(receipts: Receipt[]): Promise<number> {
+        return store.addMissing(receipts);
     }
 
     /**
-     * Get recent receipts (last N)
+     * Get recent receipts (last N), newest first
      */
     static async getRecentReceipts(count: number = 10): Promise<Receipt[]> {
-        try {
-            const receipts = await this.getAllReceipts();
-            // Sort by createdAt descending and take last N
-            return receipts
-                .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-                .slice(0, count);
-        } catch (error) {
-            console.error('Error getting recent receipts:', error);
-            return [];
-        }
+        const receipts = await store.getAll();
+        return receipts.reverse().slice(0, count);
     }
 }

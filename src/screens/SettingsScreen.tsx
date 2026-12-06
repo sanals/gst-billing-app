@@ -19,7 +19,7 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
   const [backupMethod, setBackupMethodState] = useState<BackupMethod>('manual');
   const [autoSyncEnabled, setAutoSyncEnabledState] = useState(false);
   
-  const { user, isAuthenticated, accessToken, signIn, signOut, isLoading: authLoading } = useGoogleAuth();
+  const { user, isAuthenticated, signIn, signOut, refreshAccessToken, isLoading: authLoading } = useGoogleAuth();
 
   useEffect(() => {
     loadBackupStatus();
@@ -27,31 +27,34 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
     loadAutoSyncEnabled();
   }, []);
 
+  const errorText = (error: unknown, fallback: string) =>
+    error instanceof Error && error.message ? error.message : fallback;
+
   const loadBackupStatus = async () => {
-    const status = await BackupService.getBackupStatus();
-    setBackupStatus(status);
+    try {
+      const status = await BackupService.getBackupStatus();
+      setBackupStatus(status);
+    } catch (error) {
+      // Unknown is shown as "Never" rather than as a backup that may not exist.
+      setBackupStatus(null);
+    }
   };
 
   const loadBackupMethod = async () => {
-    const method = await BackupService.getBackupMethod();
-    setBackupMethodState(method);
+    try {
+      const method = await BackupService.getBackupMethod();
+      setBackupMethodState(method === 'google_drive' ? 'google_drive' : 'manual');
+    } catch (error) {
+      setBackupMethodState('manual');
+    }
   };
 
   const loadAutoSyncEnabled = async () => {
-    const enabled = await BackupService.isAutoSyncEnabled();
-    setAutoSyncEnabledState(enabled);
-  };
-
-  const handleManualBackup = async () => {
-    setLoading(true);
     try {
-      const result = await BackupService.triggerManualBackup();
-      Alert.alert('Backup', result.message);
-      await loadBackupStatus();
+      const enabled = await BackupService.isAutoSyncEnabled();
+      setAutoSyncEnabledState(enabled === true);
     } catch (error) {
-      Alert.alert('Error', 'Failed to prepare backup');
-    } finally {
-      setLoading(false);
+      setAutoSyncEnabledState(false);
     }
   };
 
@@ -59,19 +62,29 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
     setLoading(true);
     try {
       await BackupService.shareBackupFile();
-      Alert.alert('Success', 'Backup file ready to save to Google Drive');
+      Alert.alert(
+        'Backup File Created',
+        'The backup is only safe once the file is saved outside this phone (for example in Google Drive, or sent to yourself by email). If you closed the share screen without saving it, tap the button again.'
+      );
       await loadBackupStatus();
     } catch (error) {
-      Alert.alert('Error', 'Failed to create backup file');
+      Alert.alert('Error', errorText(error, 'Failed to create backup file'));
     } finally {
       setLoading(false);
     }
   };
 
+  // Shown before every restore, from a file or from Google Drive.
+  const RESTORE_WARNING =
+    'Products, shops and company details on this phone will be REPLACED by the ones in the backup.\n\n' +
+    'Invoices and receipts in the backup will be ADDED to those already on this phone. None are deleted.\n\n' +
+    'Invoice and receipt numbering continues from whichever is higher, this phone or the backup.\n\n' +
+    'Continue?';
+
   const handleRestoreBackup = async () => {
     Alert.alert(
-      'Restore Backup',
-      'This will replace all your current data with the backup. Continue?',
+      'Restore from Backup File',
+      RESTORE_WARNING,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -80,38 +93,25 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
           onPress: async () => {
             setLoading(true);
             try {
-              // Pick backup file
+              // Pick backup file. Some file apps do not label a .json file as JSON,
+              // so plain text and "unknown type" files must be selectable too.
               const result = await DocumentPicker.getDocumentAsync({
-                type: 'application/json',
+                type: ['application/json', 'text/plain', 'application/octet-stream'],
                 copyToCacheDirectory: true,
               });
 
-              if (result.canceled) {
-                setLoading(false);
+              const fileUri = result.canceled ? undefined : result.assets?.[0]?.uri;
+              if (!fileUri) {
                 return;
               }
 
-              const fileUri = result.assets[0].uri;
-              
-              // Restore from backup
+              // Restore from backup; the service says exactly what happened.
               const restoreResult = await BackupService.restoreFromBackup(fileUri);
-              
-              if (restoreResult.success) {
-                Alert.alert('Success', restoreResult.message, [
-                  {
-                    text: 'OK',
-                    onPress: () => {
-                      loadBackupStatus();
-                      // Optionally reload app or navigate to home
-                    },
-                  },
-                ]);
-              } else {
-                Alert.alert('Error', restoreResult.message);
-              }
+              Alert.alert(restoreResult.success ? 'Success' : 'Error', restoreResult.message);
+              await loadBackupStatus();
             } catch (error) {
               console.error('Restore error:', error);
-              Alert.alert('Error', 'Failed to restore backup. Please check the file format.');
+              Alert.alert('Error', errorText(error, 'Failed to restore backup. Please check the file.'));
             } finally {
               setLoading(false);
             }
@@ -121,7 +121,29 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
     );
   };
 
+  const applyBackupMethod = async (method: BackupMethod, announce: boolean = true) => {
+    try {
+      await BackupService.setBackupMethod(method);
+      setBackupMethodState(method);
+    } catch (error) {
+      Alert.alert('Error', 'Could not save the backup method. Please try again.');
+      return;
+    }
+
+    if (!announce) return;
+
+    Alert.alert(
+      'Backup Method Changed',
+      method === 'manual'
+        ? 'Manual backup selected. Use "Export Backup File" to make a backup.'
+        : 'Google Drive backup selected. Tap "Sync Now" to upload a backup.'
+    );
+  };
+
   const handleBackupMethodChange = async (method: BackupMethod) => {
+    // Tapping the method already in use changes nothing.
+    if (method === backupMethod) return;
+
     if (method === 'google_drive' && !isAuthenticated) {
       Alert.alert(
         'Google Sign-In Required',
@@ -130,33 +152,34 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
           { text: 'Cancel', style: 'cancel' },
           {
             text: 'Sign In',
-            onPress: handleGoogleSignIn,
+            onPress: async () => {
+              // The "signed in" message is enough; the screen switches to Google Drive.
+              if (await handleGoogleSignIn()) {
+                await applyBackupMethod('google_drive', false);
+              }
+            },
           },
         ]
       );
       return;
     }
 
-    setBackupMethodState(method);
-    await BackupService.setBackupMethod(method);
-    
-    Alert.alert(
-      'Backup Method Changed',
-      method === 'manual' 
-        ? 'Manual backup selected. Use Export & Save buttons to backup.'
-        : 'Google Drive backup selected. Toggle Auto-Sync to enable automatic backups.'
-    );
+    await applyBackupMethod(method);
   };
 
-  const handleGoogleSignIn = async () => {
+  /** Resolves true only when the user is really signed in afterwards. */
+  const handleGoogleSignIn = async (): Promise<boolean> => {
     setLoading(true);
     try {
-      await signIn();
-      Alert.alert('Success', 'Signed in with Google successfully!');
-      loadBackupStatus();
+      const signedIn = await signIn();
+      if (signedIn) {
+        Alert.alert('Success', 'Signed in with Google successfully!');
+      }
+      return signedIn;
     } catch (error) {
       console.error('Google Sign-In error:', error);
       Alert.alert('Error', 'Failed to sign in with Google. Please try again.');
+      return false;
     } finally {
       setLoading(false);
     }
@@ -165,7 +188,7 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
   const handleGoogleSignOut = async () => {
     Alert.alert(
       'Sign Out',
-      'Are you sure you want to sign out? Auto-sync will be disabled.',
+      'Are you sure you want to sign out? Backups will no longer be uploaded to Google Drive.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -174,15 +197,17 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
           onPress: async () => {
             setLoading(true);
             try {
+              // Never throws: the account is always removed from this phone.
               await signOut();
               setBackupMethodState('manual');
-              await BackupService.setBackupMethod('manual');
               setAutoSyncEnabledState(false);
-              await BackupService.setAutoSyncEnabled(false);
+              try {
+                await BackupService.setBackupMethod('manual');
+                await BackupService.setAutoSyncEnabled(false);
+              } catch (error) {
+                console.error('Error saving backup settings after sign out:', error);
+              }
               Alert.alert('Success', 'Signed out successfully');
-            } catch (error) {
-              console.error('Sign out error:', error);
-              Alert.alert('Error', 'Failed to sign out');
             } finally {
               setLoading(false);
             }
@@ -192,52 +217,70 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
     );
   };
 
+  /**
+   * A fresh Google access token for one Drive operation (tokens last about an
+   * hour, so one is never kept). Tells the user and gives null when it cannot be had.
+   */
+  const getDriveToken = async (): Promise<string | null> => {
+    if (!isAuthenticated) {
+      Alert.alert('Error', 'Please sign in with Google first');
+      return null;
+    }
+    const token = await refreshAccessToken();
+    if (!token) {
+      Alert.alert(
+        'Google Drive',
+        'Could not connect to your Google account. Check the internet connection and try again. If it still fails, please sign in with Google again.'
+      );
+    }
+    return token;
+  };
+
   const handleAutoSyncToggle = async (enabled: boolean) => {
-    if (enabled && !accessToken) {
+    if (enabled && !isAuthenticated) {
       Alert.alert('Error', 'Please sign in with Google first');
       return;
     }
 
-    setAutoSyncEnabledState(enabled);
-    await BackupService.setAutoSyncEnabled(enabled);
+    try {
+      await BackupService.setAutoSyncEnabled(enabled);
+      setAutoSyncEnabledState(enabled);
+    } catch (error) {
+      Alert.alert('Error', 'Could not save this setting. Please try again.');
+      return;
+    }
 
     if (enabled) {
-      Alert.alert(
-        'Auto-Sync Enabled',
-        'Your data will automatically sync to Google Drive when changes are made.'
-      );
-      // Trigger immediate sync
+      // Upload a backup straight away; its result is shown by handleSyncNow.
       handleSyncNow();
     }
   };
 
   const handleSyncNow = async () => {
-    if (!accessToken) {
-      Alert.alert('Error', 'Please sign in with Google first');
-      return;
-    }
-
     setLoading(true);
     try {
-      const result = await BackupService.syncToGoogleDrive(accessToken);
+      const token = await getDriveToken();
+      if (!token) return;
+
+      const result = await BackupService.syncToGoogleDrive(token);
       Alert.alert(result.success ? 'Success' : 'Error', result.message);
       await loadBackupStatus();
     } catch (error) {
-      Alert.alert('Error', 'Failed to sync to Google Drive');
+      Alert.alert('Error', errorText(error, 'Failed to sync to Google Drive'));
     } finally {
       setLoading(false);
     }
   };
 
   const handleRestoreFromGoogleDrive = async () => {
-    if (!accessToken) {
+    if (!isAuthenticated) {
       Alert.alert('Error', 'Please sign in with Google first');
       return;
     }
 
     Alert.alert(
       'Restore from Google Drive',
-      'This will replace all your current data with the backup from Google Drive. Continue?',
+      RESTORE_WARNING,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -246,11 +289,14 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
           onPress: async () => {
             setLoading(true);
             try {
-              const result = await BackupService.restoreFromGoogleDrive(accessToken);
+              const token = await getDriveToken();
+              if (!token) return;
+
+              const result = await BackupService.restoreFromGoogleDrive(token);
               Alert.alert(result.success ? 'Success' : 'Error', result.message);
               await loadBackupStatus();
             } catch (error) {
-              Alert.alert('Error', 'Failed to restore from Google Drive');
+              Alert.alert('Error', errorText(error, 'Failed to restore from Google Drive'));
             } finally {
               setLoading(false);
             }
@@ -260,10 +306,11 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
     );
   };
 
-  const formatDate = (dateString?: string) => {
+  const formatDate = (dateString?: string | null) => {
     if (!dateString) return 'Never';
     try {
       const date = new Date(dateString);
+      if (isNaN(date.getTime())) return 'Never';
       return date.toLocaleString('en-IN', {
         day: '2-digit',
         month: 'short',
@@ -275,6 +322,12 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
       return 'Unknown';
     }
   };
+
+  // What the last backup held. A missing or odd value shows as 0, never a crash.
+  const count = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  const hasBackup = formatDate(backupStatus?.lastBackupDate) !== 'Never';
+  const hasDriveBackup = formatDate(backupStatus?.lastSyncDate) !== 'Never';
 
   const styles = getStyles(theme);
 
@@ -347,7 +400,7 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
                   <Text style={[styles.methodButtonText, backupMethod === 'google_drive' && styles.methodButtonTextActive]}>
                     Google Drive
                   </Text>
-                  <Text style={styles.methodButtonDesc}>Auto-sync</Text>
+                  <Text style={styles.methodButtonDesc}>Google sign-in</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -357,49 +410,47 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
               <View style={styles.backupCard}>
                 <Text style={styles.backupTitle}>Manual Backup</Text>
                 <Text style={styles.backupDescription}>
-                  Export and save your backup manually to any Google Drive account.
+                  Creates a backup file that you save yourself, for example to Google Drive or by email. Nothing is backed up until you do this.
                 </Text>
-                
-                {backupStatus && (
-                  <View style={styles.backupInfo}>
-                    <View style={styles.backupInfoRow}>
-                      <Text style={styles.backupInfoLabel}>Last Backup:</Text>
-                      <Text style={styles.backupInfoValue}>
-                        {formatDate(backupStatus.lastBackupDate)}
-                      </Text>
-                    </View>
-                    <View style={styles.backupInfoRow}>
-                      <Text style={styles.backupInfoLabel}>Invoices:</Text>
-                      <Text style={styles.backupInfoValue}>{backupStatus.totalInvoices || 0}</Text>
-                    </View>
-                    <View style={styles.backupInfoRow}>
-                      <Text style={styles.backupInfoLabel}>Products:</Text>
-                      <Text style={styles.backupInfoValue}>{backupStatus.totalProducts || 0}</Text>
-                    </View>
-                  </View>
-                )}
 
-                <TouchableOpacity 
+                <View style={styles.backupInfo}>
+                  <View style={styles.backupInfoRow}>
+                    <Text style={styles.backupInfoLabel}>Last Backup:</Text>
+                    <Text style={styles.backupInfoValue}>
+                      {formatDate(backupStatus?.lastBackupDate)}
+                    </Text>
+                  </View>
+                  {hasBackup && (
+                    <>
+                      <View style={styles.backupInfoRow}>
+                        <Text style={styles.backupInfoLabel}>Invoices:</Text>
+                        <Text style={styles.backupInfoValue}>{count(backupStatus?.totalInvoices)}</Text>
+                      </View>
+                      <View style={styles.backupInfoRow}>
+                        <Text style={styles.backupInfoLabel}>Receipts:</Text>
+                        <Text style={styles.backupInfoValue}>{count(backupStatus?.totalReceipts)}</Text>
+                      </View>
+                      <View style={styles.backupInfoRow}>
+                        <Text style={styles.backupInfoLabel}>Products:</Text>
+                        <Text style={styles.backupInfoValue}>{count(backupStatus?.totalProducts)}</Text>
+                      </View>
+                    </>
+                  )}
+                </View>
+
+                <TouchableOpacity
                   style={[styles.backupButton, loading && styles.buttonDisabled]}
-                  onPress={handleManualBackup}
+                  onPress={handleExportBackup}
                   disabled={loading}
                 >
                   {loading ? (
                     <ActivityIndicator color="#fff" size="small" />
                   ) : (
-                    <Text style={styles.backupButtonText}>Prepare Backup</Text>
+                    <Text style={styles.backupButtonText}>Export Backup File</Text>
                   )}
                 </TouchableOpacity>
 
-                <TouchableOpacity 
-                  style={[styles.backupButton, styles.backupButtonSecondary, loading && styles.buttonDisabled]}
-                  onPress={handleExportBackup}
-                  disabled={loading}
-                >
-                  <Text style={styles.backupButtonTextSecondary}>Export & Save to Drive</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity 
+                <TouchableOpacity
                   style={[styles.backupButton, styles.backupButtonRestore, loading && styles.buttonDisabled]}
                   onPress={handleRestoreBackup}
                   disabled={loading}
@@ -408,8 +459,8 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
                 </TouchableOpacity>
 
                 <Text style={styles.backupNote}>
-                  💡 Choose any Google Drive account when saving.{'\n'}
-                  📥 Android also backs up automatically to device's primary account.
+                  💡 The backup file holds your products, shops, company details, invoice and receipt numbering, and your invoice and receipt records.{'\n'}
+                  It does NOT hold the PDF files. Save the file outside this phone: a copy kept only on the phone is lost with the phone.
                 </Text>
               </View>
             )}
@@ -417,12 +468,12 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
             {/* Google Drive Backup Section */}
             {backupMethod === 'google_drive' && (
               <View style={styles.backupCard}>
-                <Text style={styles.backupTitle}>Google Drive Auto-Sync</Text>
-                
+                <Text style={styles.backupTitle}>Google Drive Backup</Text>
+
                 {!isAuthenticated ? (
                   <>
                     <Text style={styles.backupDescription}>
-                      Sign in with Google to enable automatic sync to your Google Drive.
+                      Sign in with Google to upload your backup to your Google Drive.
                     </Text>
                     <TouchableOpacity 
                       style={[styles.backupButton, (loading || authLoading) && styles.buttonDisabled]}
@@ -450,31 +501,37 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
                       </TouchableOpacity>
                     </View>
 
-                    {backupStatus && (
-                      <View style={styles.backupInfo}>
-                        <View style={styles.backupInfoRow}>
-                          <Text style={styles.backupInfoLabel}>Last Sync:</Text>
-                          <Text style={styles.backupInfoValue}>
-                            {formatDate(backupStatus.lastSyncDate || backupStatus.lastBackupDate)}
-                          </Text>
-                        </View>
-                        <View style={styles.backupInfoRow}>
-                          <Text style={styles.backupInfoLabel}>Invoices:</Text>
-                          <Text style={styles.backupInfoValue}>{backupStatus.totalInvoices || 0}</Text>
-                        </View>
-                        <View style={styles.backupInfoRow}>
-                          <Text style={styles.backupInfoLabel}>Products:</Text>
-                          <Text style={styles.backupInfoValue}>{backupStatus.totalProducts || 0}</Text>
-                        </View>
+                    <View style={styles.backupInfo}>
+                      <View style={styles.backupInfoRow}>
+                        <Text style={styles.backupInfoLabel}>Last Sync:</Text>
+                        <Text style={styles.backupInfoValue}>
+                          {formatDate(backupStatus?.lastSyncDate)}
+                        </Text>
                       </View>
-                    )}
+                      {hasDriveBackup && (
+                        <>
+                          <View style={styles.backupInfoRow}>
+                            <Text style={styles.backupInfoLabel}>Invoices:</Text>
+                            <Text style={styles.backupInfoValue}>{count(backupStatus?.totalInvoices)}</Text>
+                          </View>
+                          <View style={styles.backupInfoRow}>
+                            <Text style={styles.backupInfoLabel}>Receipts:</Text>
+                            <Text style={styles.backupInfoValue}>{count(backupStatus?.totalReceipts)}</Text>
+                          </View>
+                          <View style={styles.backupInfoRow}>
+                            <Text style={styles.backupInfoLabel}>Products:</Text>
+                            <Text style={styles.backupInfoValue}>{count(backupStatus?.totalProducts)}</Text>
+                          </View>
+                        </>
+                      )}
+                    </View>
 
                     {/* Auto-Sync Toggle */}
                     <View style={styles.autoSyncRow}>
                       <View style={styles.autoSyncInfo}>
-                        <Text style={styles.autoSyncLabel}>Auto-Sync</Text>
+                        <Text style={styles.autoSyncLabel}>Sync on Save</Text>
                         <Text style={styles.autoSyncDesc}>
-                          Automatically sync when data changes
+                          Also uploads the backup each time you save Company Settings. New invoices, receipts and products are not uploaded on their own: tap Sync Now.
                         </Text>
                       </View>
                       <Switch
@@ -507,37 +564,13 @@ export default function SettingsScreen({ navigation }: SettingsScreenProps) {
                     </TouchableOpacity>
 
                     <Text style={styles.backupNote}>
-                      ☁️ Your data is securely synced to your Google Drive.{'\n'}
-                      🔄 {autoSyncEnabled ? 'Auto-sync is enabled' : 'Enable auto-sync for automatic backups'}
+                      ☁️ The backup is uploaded to your Google Drive when you tap Sync Now{autoSyncEnabled ? ' and when you save Company Settings' : ''}. It is not uploaded at any other time.{'\n'}
+                      It holds your products, shops, company details, invoice and receipt numbering, and your invoice and receipt records. It does NOT hold the PDF files.
                     </Text>
                   </>
                 )}
               </View>
             )}
-          </View>
-
-          <View style={styles.settingsGroup}>
-            <Text style={styles.groupTitle}>General</Text>
-            <TouchableOpacity style={styles.settingItem}>
-              <Text style={styles.settingText}>Profile</Text>
-              <Text style={styles.settingArrow}>›</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.settingItem}>
-              <Text style={styles.settingText}>Notifications</Text>
-              <Text style={styles.settingArrow}>›</Text>
-            </TouchableOpacity>
-          </View>
-
-          <View style={styles.settingsGroup}>
-            <Text style={styles.groupTitle}>App</Text>
-            <TouchableOpacity style={styles.settingItem}>
-              <Text style={styles.settingText}>Theme</Text>
-              <Text style={styles.settingArrow}>›</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.settingItem}>
-              <Text style={styles.settingText}>Language</Text>
-              <Text style={styles.settingArrow}>›</Text>
-            </TouchableOpacity>
           </View>
 
           <View style={styles.settingsGroup}>

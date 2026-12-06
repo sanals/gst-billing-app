@@ -23,17 +23,17 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { RootStackParamList } from '../navigation/AppNavigator';
 import DateTimePicker from '@react-native-community/datetimepicker';
+import { Receipt } from '../types/receipt';
+import { ReceiptStorageService } from '../services/ReceiptStorageService';
+import { CompanySettingsService } from '../services/CompanySettingsService';
+import { linkFilesToRecords, SavedDocument } from '../services/SavedDocuments';
 
 type SavedReceiptsScreenProps = {
     navigation: StackNavigationProp<RootStackParamList, 'SavedReceipts'>;
 };
 
-interface SavedReceipt {
-    uri: string;
-    name: string;
-    size?: number;
-    modificationTime?: number;
-}
+/** A PDF in the receipts folder and/or the stored receipt it belongs to. */
+type SavedReceipt = SavedDocument<Receipt>;
 
 type FilterType = 'today' | 'date' | 'month' | 'custom';
 
@@ -44,6 +44,7 @@ export default function SavedReceiptsScreen({ navigation }: SavedReceiptsScreenP
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [sharing, setSharing] = useState<string | null>(null);
+    const [busyKey, setBusyKey] = useState<string | null>(null); // entry being deleted or re-created
     const [searchQuery, setSearchQuery] = useState('');
 
     // Summary modal state
@@ -66,34 +67,22 @@ export default function SavedReceiptsScreen({ navigation }: SavedReceiptsScreenP
 
     const loadReceipts = async () => {
         try {
-            const savedReceipts = await PDFService.getSavedReceipts();
-            const receiptList: SavedReceipt[] = savedReceipts.map((info) => {
-                const fileName = info.uri.split('/').pop() || 'Unknown';
-                const baseName = fileName.replace('.pdf', '');
-
-                let displayName = baseName;
-
-                // Handle Summary files differently
-                if (baseName.startsWith('Summary_')) {
-                    // New format: Summary_Jan-2026_timestamp.pdf or Summary_2026-01-25_timestamp.pdf
-                    // Remove timestamp (last underscore-number part)
-                    const withoutTimestamp = baseName.replace(/_\d+$/, '');
-                    // Replace underscores with spaces and clean up
-                    displayName = withoutTimestamp.replace(/_/g, ' ').replace(' to ', ' to ');
-                } else {
-                    // Regular receipts: ReceiptNumber_YYYY-MM-DD.pdf
-                    const parts = baseName.split('_');
-                    const receiptParts = parts.slice(0, -1);
-                    displayName = receiptParts.join('-') || baseName;
-                }
-
-                return {
-                    uri: info.uri,
-                    name: displayName,
-                    size: info.size,
-                    modificationTime: info.modificationTime,
-                };
-            });
+            const files = await PDFService.getSavedReceipts();
+            let records: Receipt[] = [];
+            try {
+                records = await ReceiptStorageService.getAllReceipts();
+            } catch (error) {
+                console.error('Error loading receipt records:', error);
+                Alert.alert(
+                    'Error',
+                    'The saved receipt records could not be read. The PDF files are listed, but deleting is limited until this works. Please close the app and try again.'
+                );
+            }
+            const receiptList = linkFilesToRecords(
+                files.map((info) => ({ uri: info.uri, size: info.size, modificationTime: info.modificationTime })),
+                records,
+                (receipt) => receipt.fullReceiptNumber
+            );
             setReceipts(receiptList);
         } catch (error) {
             console.error('Error loading receipts:', error);
@@ -178,28 +167,96 @@ export default function SavedReceiptsScreen({ navigation }: SavedReceiptsScreenP
         }
     };
 
-    const handleDelete = (uri: string, name: string) => {
+    /** Removes only the PDF file. The receipt (if any) stays in summaries. */
+    const deletePdfOnly = async (item: SavedReceipt) => {
+        if (!item.uri) return;
+        setBusyKey(item.key);
+        try {
+            await PDFService.deletePDF(item.uri);
+            if (item.record && item.record.pdfFileName) {
+                await ReceiptStorageService.saveReceipt({ ...item.record, pdfFileName: undefined });
+            }
+            await loadReceipts();
+        } catch (error) {
+            console.error('Error deleting receipt PDF:', error);
+            Alert.alert('Error', 'Failed to delete the PDF');
+        } finally {
+            setBusyKey(null);
+        }
+    };
+
+    /** Removes the receipt record (so summaries no longer count it) and its PDF. The number is not reused. */
+    const deleteReceipt = async (item: SavedReceipt) => {
+        if (!item.record) return;
+        setBusyKey(item.key);
+        try {
+            await ReceiptStorageService.deleteReceipt(item.record.id);
+            if (item.uri) {
+                await PDFService.deletePDF(item.uri).catch((error) =>
+                    console.error('Receipt deleted but the PDF file could not be removed:', error)
+                );
+            }
+            await loadReceipts();
+            Alert.alert('Deleted', `Receipt ${item.name} was deleted.`);
+        } catch (error) {
+            console.error('Error deleting receipt:', error);
+            await loadReceipts();
+            Alert.alert('Error', `Receipt ${item.name} could not be deleted. Please try again.`);
+        } finally {
+            setBusyKey(null);
+        }
+    };
+
+    const handleDelete = (item: SavedReceipt) => {
+        if (item.kind === 'summary' || !item.record) {
+            Alert.alert(
+                item.kind === 'summary' ? 'Delete Summary' : 'Delete Receipt PDF',
+                item.kind === 'summary'
+                    ? `Delete ${item.name}?`
+                    : `No receipt record is stored for ${item.name}, so only the PDF file will be deleted. Summaries are not changed.`,
+                [
+                    { text: 'Cancel', style: 'cancel' },
+                    { text: 'Delete', style: 'destructive', onPress: () => deletePdfOnly(item) },
+                ]
+            );
+            return;
+        }
+
+        const receiptText =
+            'DELETE RECEIPT: the receipt is removed from receipt summaries. Its number is not used again.';
+        if (!item.uri) {
+            Alert.alert(`Delete ${item.name}?`, receiptText, [
+                { text: 'Cancel', style: 'cancel' },
+                { text: 'Delete receipt', style: 'destructive', onPress: () => deleteReceipt(item) },
+            ]);
+            return;
+        }
         Alert.alert(
-            'Delete Receipt',
-            `Are you sure you want to delete ${name}?`,
+            `Delete ${item.name}?`,
+            `${receiptText}\n\nPDF ONLY: just the PDF file is removed to free space. The receipt stays in summaries.`,
             [
                 { text: 'Cancel', style: 'cancel' },
-                {
-                    text: 'Delete',
-                    style: 'destructive',
-                    onPress: async () => {
-                        try {
-                            await PDFService.deletePDF(uri);
-                            Alert.alert('Success', 'Receipt deleted successfully');
-                            loadReceipts();
-                        } catch (error) {
-                            console.error('Error deleting receipt:', error);
-                            Alert.alert('Error', 'Failed to delete receipt');
-                        }
-                    },
-                },
+                { text: 'PDF only', onPress: () => deletePdfOnly(item) },
+                { text: 'Delete receipt', style: 'destructive', onPress: () => deleteReceipt(item) },
             ]
         );
+    };
+
+    /** Makes the PDF again from the stored receipt (after a restore, or after "PDF only"). */
+    const handleCreatePdf = async (item: SavedReceipt) => {
+        if (!item.record || busyKey) return;
+        setBusyKey(item.key);
+        try {
+            const settings = await CompanySettingsService.getSettingsStrict();
+            const path = await PDFService.generateReceiptPDF(item.record, settings);
+            await ReceiptStorageService.saveReceipt({ ...item.record, pdfFileName: path.split('/').pop() });
+            await loadReceipts();
+        } catch (error) {
+            console.error('Error creating receipt PDF:', error);
+            Alert.alert('Error', 'The PDF could not be created. Please try again.');
+        } finally {
+            setBusyKey(null);
+        }
     };
 
     const formatDate = (timestamp?: number): string => {
@@ -546,7 +603,11 @@ export default function SavedReceiptsScreen({ navigation }: SavedReceiptsScreenP
             {(() => {
                 const filteredReceipts = receipts.filter((r) => {
                     if (!searchQuery.trim()) return true;
-                    return r.name.toLowerCase().includes(searchQuery.toLowerCase());
+                    const q = searchQuery.trim().toLowerCase();
+                    return (
+                        r.name.toLowerCase().includes(q) ||
+                        (r.record?.payeeName || '').toLowerCase().includes(q)
+                    );
                 });
 
                 if (receipts.length === 0) {
@@ -566,42 +627,71 @@ export default function SavedReceiptsScreen({ navigation }: SavedReceiptsScreenP
                 return (
                     <FlatList
                         data={filteredReceipts}
-                        keyExtractor={(item) => item.uri}
+                        keyExtractor={(item) => item.key}
                         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />}
-                        renderItem={({ item }) => (
-                            <View style={styles.card}>
-                                <View style={styles.info}>
-                                    <Text style={styles.name}>{item.name}</Text>
-                                    <Text style={styles.date}>{formatDate(item.modificationTime)}</Text>
-                                    <Text style={styles.size}>{formatFileSize(item.size)}</Text>
-                                </View>
-                                <View style={styles.actions}>
-                                    <TouchableOpacity
-                                        style={[styles.actionBtn, styles.previewBtn]}
-                                        onPress={() => handlePreview(item.uri)}
-                                    >
-                                        <Text style={styles.actionText}>Preview</Text>
-                                    </TouchableOpacity>
-                                    <TouchableOpacity
-                                        style={[styles.actionBtn, styles.shareBtn]}
-                                        onPress={() => handleShare(item.uri, item.name)}
-                                        disabled={sharing === item.uri}
-                                    >
-                                        {sharing === item.uri ? (
-                                            <ActivityIndicator size="small" color="#fff" />
-                                        ) : (
-                                            <Text style={styles.actionText}>Share</Text>
+                        renderItem={({ item }) => {
+                            const uri = item.uri;
+                            const busy = busyKey === item.key;
+                            return (
+                                <View style={styles.card}>
+                                    <View style={styles.info}>
+                                        <Text style={styles.name}>{item.name}</Text>
+                                        {item.record && (
+                                            <Text style={styles.date}>
+                                                {item.record.payeeName}  •  ₹{Number(item.record.amount || 0).toFixed(2)}
+                                            </Text>
                                         )}
-                                    </TouchableOpacity>
-                                    <TouchableOpacity
-                                        style={[styles.actionBtn, styles.deleteBtn]}
-                                        onPress={() => handleDelete(item.uri, item.name)}
-                                    >
-                                        <Text style={styles.actionText}>Delete</Text>
-                                    </TouchableOpacity>
+                                        <Text style={styles.date}>{formatDate(item.modificationTime)}</Text>
+                                        <Text style={styles.size}>
+                                            {uri ? formatFileSize(item.size) : 'No PDF on this phone'}
+                                        </Text>
+                                    </View>
+                                    <View style={styles.actions}>
+                                        {uri ? (
+                                            <>
+                                                <TouchableOpacity
+                                                    style={[styles.actionBtn, styles.previewBtn]}
+                                                    onPress={() => handlePreview(uri)}
+                                                    disabled={busy}
+                                                >
+                                                    <Text style={styles.actionText}>Preview</Text>
+                                                </TouchableOpacity>
+                                                <TouchableOpacity
+                                                    style={[styles.actionBtn, styles.shareBtn]}
+                                                    onPress={() => handleShare(uri, item.name)}
+                                                    disabled={busy || sharing === uri}
+                                                >
+                                                    {sharing === uri ? (
+                                                        <ActivityIndicator size="small" color="#fff" />
+                                                    ) : (
+                                                        <Text style={styles.actionText}>Share</Text>
+                                                    )}
+                                                </TouchableOpacity>
+                                            </>
+                                        ) : (
+                                            <TouchableOpacity
+                                                style={[styles.actionBtn, styles.previewBtn]}
+                                                onPress={() => handleCreatePdf(item)}
+                                                disabled={busy}
+                                            >
+                                                {busy ? (
+                                                    <ActivityIndicator size="small" color="#fff" />
+                                                ) : (
+                                                    <Text style={styles.actionText}>Create PDF</Text>
+                                                )}
+                                            </TouchableOpacity>
+                                        )}
+                                        <TouchableOpacity
+                                            style={[styles.actionBtn, styles.deleteBtn]}
+                                            onPress={() => handleDelete(item)}
+                                            disabled={busy}
+                                        >
+                                            <Text style={styles.actionText}>Delete</Text>
+                                        </TouchableOpacity>
+                                    </View>
                                 </View>
-                            </View>
-                        )}
+                            );
+                        }}
                         contentContainerStyle={styles.list}
                         ListEmptyComponent={
                             <Text style={styles.noResultsText}>No receipts match your search</Text>

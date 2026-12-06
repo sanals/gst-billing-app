@@ -1,197 +1,74 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { NumberCounter } from './NumberCounter';
 
-const INVOICE_COUNTER_KEY = '@invoice_counter';
+const counter = new NumberCounter('@invoice_counter', 'INV');
 
-interface CounterData {
-  [key: string]: number | string;
-}
+type Numbered = { number: string; fullNumber: string };
 
+const numbered = (prefix: string, n: number): Numbered => ({
+  number: n.toString(),
+  fullNumber: counter.format(prefix, n),
+});
+
+/** Invoice numbering. All the real work is in NumberCounter. */
 export class InvoiceCounterService {
-  /**
-   * Get the next invoice number for a given prefix (without reserving)
-   * Use this for preview purposes only
-   * Returns formatted string like "KTMVS-1" (starts from 1)
-   */
-  static async getNextInvoiceNumber(prefix: string): Promise<{
-    number: string;
-    fullNumber: string;
-  }> {
-    try {
-      const counters = await this.loadCounters();
-      const currentNumber = (counters[prefix] as number) || 0;
-      const nextNumber = currentNumber + 1;
-
-      return {
-        number: nextNumber.toString(),
-        fullNumber: `${prefix}-${nextNumber}`,
-      };
-    } catch (error) {
-      console.error('Error getting next invoice number:', error);
-      return {
-        number: '1',
-        fullNumber: `${prefix}-1`,
-      };
-    }
+  /** The prefix as printed (trimmed; "INV" when blank). */
+  static cleanPrefix(prefix: string | null | undefined): string {
+    return counter.cleanPrefix(prefix);
   }
 
   /**
-   * Reserve and return the next invoice number atomically
-   * This prevents race conditions by immediately incrementing the counter
-   * Use this when actually creating an invoice
+   * The next invoice number, WITHOUT reserving it. For showing on screen only.
+   * Gives "<prefix>-1" if storage cannot be read; the save step checks again strictly.
    */
-  static async reserveNextInvoiceNumber(prefix: string): Promise<{
-    number: string;
-    fullNumber: string;
-  }> {
-    try {
-      const counters = await this.loadCounters();
-      const currentNumber = (counters[prefix] as number) || 0;
-      const nextNumber = currentNumber + 1;
+  static async getNextInvoiceNumber(prefix: string): Promise<Numbered> {
+    return numbered(prefix, (await counter.getCurrent(prefix)) + 1);
+  }
 
-      counters[prefix] = nextNumber;
-      await this.saveCounters(counters);
+  /** The next invoice number, WITHOUT reserving it. THROWS if storage cannot be read. */
+  static async getNextInvoiceNumberStrict(prefix: string): Promise<Numbered> {
+    return numbered(prefix, (await counter.getCurrentStrict(prefix)) + 1);
+  }
 
-      console.log(`Invoice number reserved for ${prefix}: ${nextNumber}`);
-
-      return {
-        number: nextNumber.toString(),
-        fullNumber: `${prefix}-${nextNumber}`,
-      };
-    } catch (error) {
-      console.error('Error reserving invoice number:', error);
-      throw error;
-    }
+  /** Takes the next number and records it as used, as one step. */
+  static async reserveNextInvoiceNumber(prefix: string): Promise<Numbered> {
+    return numbered(prefix, await counter.reserveNext(prefix));
   }
 
   /**
-   * Increment the counter after successful invoice creation
-   * @deprecated Use reserveNextInvoiceNumber instead for atomic operations
-   */
-  static async incrementCounter(prefix: string): Promise<void> {
-    try {
-      const counters = await this.loadCounters();
-      const currentNumber = (counters[prefix] as number) || 0;
-      counters[prefix] = currentNumber + 1;
-      await this.saveCounters(counters);
-      console.log(`Counter incremented for ${prefix}: ${counters[prefix]}`);
-    } catch (error) {
-      console.error('Error incrementing counter:', error);
-      throw error;
-    }
-  }
-
-  /**
-   * Use a specific invoice number (for manual entry)
-   * Updates the counter if the number is higher than current
+   * Records that this invoice number has been used. The counter only moves up, so it
+   * is safe to call again when a save is retried.
    */
   static async useInvoiceNumber(prefix: string, number: number): Promise<void> {
-    try {
-      const counters = await this.loadCounters();
-      const currentNumber = (counters[prefix] as number) || 0;
-
-      if (number > currentNumber) {
-        counters[prefix] = number;
-        await this.saveCounters(counters);
-        console.log(`Counter updated for ${prefix}: ${number}`);
-      }
-    } catch (error) {
-      console.error('Error using invoice number:', error);
-      throw error;
-    }
+    await counter.markUsed(prefix, number);
   }
 
-  /**
-   * Get current counter value without incrementing
-   */
+  /** Last number used (0 if none, or if storage cannot be read). */
   static async getCurrentCounter(prefix: string): Promise<number> {
-    try {
-      const counters = await this.loadCounters();
-      return (counters[prefix] as number) || 0;
-    } catch (error) {
-      console.error('Error getting current counter:', error);
-      return 0;
-    }
+    return counter.getCurrent(prefix);
   }
 
-  /**
-   * Set counter to a specific value
-   * Useful for manual adjustments or imports
-   */
+  /** Sets the counter to exactly `value`. THROWS on storage failure. */
   static async setCounter(prefix: string, value: number): Promise<void> {
-    try {
-      const counters = await this.loadCounters();
-      counters[prefix] = value;
-      await this.saveCounters(counters);
-      console.log(`Counter set for ${prefix}: ${value}`);
-    } catch (error) {
-      console.error('Error setting counter:', error);
-      throw error;
-    }
+    await counter.set(prefix, value);
   }
 
-  /**
-   * Reset counter for a prefix (e.g., start of new fiscal year)
-   */
+  /** Restarts numbering for a prefix. Numbers already issued will be issued again. */
   static async resetCounter(prefix: string, startFrom: number = 0): Promise<void> {
-    try {
-      const counters = await this.loadCounters();
-      counters[prefix] = startFrom;
-      await this.saveCounters(counters);
-      console.log(`Counter reset for ${prefix} to: ${startFrom}`);
-    } catch (error) {
-      console.error('Error resetting counter:', error);
-      throw error;
-    }
+    await counter.set(prefix, startFrom);
   }
 
-  /**
-   * Delete counter for a prefix
-   */
   static async deleteCounter(prefix: string): Promise<void> {
-    try {
-      const counters = await this.loadCounters();
-      delete counters[prefix];
-      await this.saveCounters(counters);
-      console.log(`Counter deleted for ${prefix}`);
-    } catch (error) {
-      console.error('Error deleting counter:', error);
-      throw error;
-    }
+    await counter.remove(prefix);
   }
 
-  /**
-   * Get all counters (for debugging or admin purposes)
-   */
-  static async getAllCounters(): Promise<CounterData> {
-    return await this.loadCounters();
+  /** Every counter (for backups). THROWS if storage cannot be read. */
+  static async getAllCounters(): Promise<Record<string, number>> {
+    return counter.getAllStrict();
   }
 
-  /**
-   * Load counters from storage
-   */
-  private static async loadCounters(): Promise<CounterData> {
-    try {
-      const data = await AsyncStorage.getItem(INVOICE_COUNTER_KEY);
-      if (data) {
-        return JSON.parse(data);
-      }
-      return {};
-    } catch (error) {
-      console.error('Error loading counters:', error);
-      return {};
-    }
-  }
-
-  /**
-   * Save counters to storage
-   */
-  private static async saveCounters(counters: CounterData): Promise<void> {
-    try {
-      await AsyncStorage.setItem(INVOICE_COUNTER_KEY, JSON.stringify(counters));
-    } catch (error) {
-      console.error('Error saving counters:', error);
-      throw error;
-    }
+  /** Brings in counters from a backup; each ends up as the higher of the two values. */
+  static async mergeCounters(incoming: unknown): Promise<void> {
+    await counter.mergeFrom(incoming);
   }
 
   /**
@@ -199,11 +76,8 @@ export class InvoiceCounterService {
    * e.g., formatInvoiceNumber("KTMVS", 5, 3) => "KTMVS-005"
    */
   static formatInvoiceNumber(prefix: string, number: number, padding: number = 0): string {
-    if (padding > 0) {
-      const paddedNumber = number.toString().padStart(padding, '0');
-      return `${prefix}-${paddedNumber}`;
-    }
-    return `${prefix}-${number}`;
+    const clean = counter.cleanPrefix(prefix);
+    return padding > 0 ? `${clean}-${number.toString().padStart(padding, '0')}` : `${clean}-${number}`;
   }
 
   /**
@@ -211,15 +85,6 @@ export class InvoiceCounterService {
    * e.g., "KTMVS-101" => { prefix: "KTMVS", number: 101 }
    */
   static parseInvoiceNumber(fullNumber: string): { prefix: string; number: number } | null {
-    const parts = fullNumber.split('-');
-    if (parts.length === 2) {
-      const prefix = parts[0];
-      const number = parseInt(parts[1], 10);
-      if (!isNaN(number)) {
-        return { prefix, number };
-      }
-    }
-    return null;
+    return NumberCounter.parse(fullNumber);
   }
 }
-

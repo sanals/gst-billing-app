@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   View,
   Text,
@@ -13,9 +13,43 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import { useTheme } from '../contexts/ThemeContext';
 import { StorageService } from '../services/StorageService';
+import { Product } from '../types/product';
+import { sanitizeDecimalText, parseAmount } from '../utils/numberInput';
 
-const GST_RATES = [5, 12, 18, 28];
+const GST_RATES = [0, 5, 12, 18, 28];
 const UNITS = ['Pcs', 'Kg', 'Ltr', 'Box'];
+
+// Decimal places that can be typed. Quantities on invoices can be fractions (2.5 Kg),
+// so stock can be a fraction too.
+const PRICE_DECIMALS = 4;
+const STOCK_DECIMALS = 3;
+
+/** A stored number as the text to show in its field ('' when there is no usable number). */
+const numberToFieldText = (value: unknown, maxDecimals: number): string => {
+  if (value === null || value === undefined || value === '') return '';
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return '';
+  const factor = Math.pow(10, maxDecimals);
+  // Rounding removes floating point dust such as 7.300000000000001
+  return String(Math.round(n * factor) / factor);
+};
+
+const sameName = (a: unknown, b: unknown): boolean =>
+  String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase();
+
+/** A question with two buttons. Resolves true only when the second (go ahead) button is tapped. */
+const ask = (title: string, message: string, cancelText: string, confirmText: string): Promise<boolean> =>
+  new Promise((resolve) => {
+    Alert.alert(
+      title,
+      message,
+      [
+        { text: cancelText, style: 'cancel', onPress: () => resolve(false) },
+        { text: confirmText, onPress: () => resolve(true) },
+      ],
+      { cancelable: false }
+    );
+  });
 
 const AddProductScreen = ({ navigation, route }: any) => {
   const { theme, themeMode } = useTheme();
@@ -26,90 +60,137 @@ const AddProductScreen = ({ navigation, route }: any) => {
 
   const [name, setName] = useState(editingProduct?.name || '');
   const [hsnCode, setHsnCode] = useState(editingProduct?.hsnCode || '');
+  // Price and stock are kept as the TEXT typed; they become numbers only when saving
   const [basePrice, setBasePrice] = useState(
-    editingProduct ? editingProduct.basePrice.toString() : ''
+    numberToFieldText(editingProduct?.basePrice, PRICE_DECIMALS)
   );
-  const [gstRate, setGstRate] = useState(editingProduct?.gstRate || 18);
+  // 0 is a real GST rate, so only a missing rate falls back to 18
+  const [gstRate, setGstRate] = useState<number>(editingProduct?.gstRate ?? 18);
   const [unit, setUnit] = useState(editingProduct?.unit || 'Pcs');
   const [stock, setStock] = useState(
-    editingProduct?.stock != null ? editingProduct.stock.toString() : ''
+    numberToFieldText(editingProduct?.stock, STOCK_DECIMALS)
   );
 
+  // Blocks a second tap on Save straight away (state only takes effect after a re-render)
+  const savingRef = useRef(false);
+
   const handleBasePriceChange = (value: string) => {
-    // Allow empty string for clearing
-    if (value === '' || value === '.') {
-      setBasePrice(value);
-      return;
-    }
-
-    // Validate: only allow numbers and one decimal point
-    const numericRegex = /^[0-9]*\.?[0-9]*$/;
-    if (!numericRegex.test(value)) {
-      return; // Don't update if invalid
-    }
-
-    // Prevent negative values (check if starts with minus)
-    if (value.startsWith('-')) {
-      return;
-    }
-
-    setBasePrice(value);
+    setBasePrice(sanitizeDecimalText(value, PRICE_DECIMALS));
   };
 
   const handleStockChange = (value: string) => {
-    // Allow empty string for clearing
-    if (value === '') {
-      setStock(value);
-      return;
-    }
-
-    // Validate: only allow whole numbers (no decimals for stock)
-    const numericRegex = /^[0-9]+$/;
-    if (!numericRegex.test(value)) {
-      return; // Don't update if invalid
-    }
-
-    // Prevent negative values
-    if (value.startsWith('-')) {
-      return;
-    }
-
-    setStock(value);
+    setStock(sanitizeDecimalText(value, STOCK_DECIMALS));
   };
 
   const handleSave = async () => {
-    if (!name || !hsnCode || !basePrice) {
-      Alert.alert('Error', 'Please fill all fields');
+    if (savingRef.current) {
       return;
     }
+    savingRef.current = true;
+    let saved = false;
+    try {
+      saved = await saveProduct();
+    } finally {
+      // After a successful save the screen is closing: stay locked so a late tap cannot save again
+      if (!saved) {
+        savingRef.current = false;
+      }
+    }
+  };
 
-    const price = parseFloat(basePrice);
-    if (isNaN(price) || price < 0) {
-      Alert.alert('Error', 'Please enter a valid price');
-      return;
+  /** Checks the form and saves. Returns true only when the product was stored. */
+  const saveProduct = async (): Promise<boolean> => {
+    const trimmedName = name.trim();
+    const trimmedHsn = String(hsnCode).trim();
+
+    if (!trimmedName || !trimmedHsn || !basePrice.trim()) {
+      Alert.alert('Error', 'Please enter the product name, HSN code and base price.');
+      return false;
     }
 
-    // Check for duplicate product name (skip if editing and name hasn't changed)
-    const existingProducts = await StorageService.getProducts();
-    const nameChanged = !isEditing || name.toLowerCase().trim() !== editingProduct.name.toLowerCase().trim();
-    if (nameChanged) {
-      const duplicateName = existingProducts.find(
-        p => p.name.toLowerCase().trim() === name.toLowerCase().trim()
+    const price = parseAmount(basePrice);
+    if (Number.isNaN(price)) {
+      Alert.alert('Invalid Price', 'Please enter the base price as a number, for example 120 or 12.75. It cannot be negative.');
+      return false;
+    }
+
+    const stockText = stock.trim();
+    const stockValue = stockText === '' ? 0 : parseAmount(stockText);
+    if (Number.isNaN(stockValue)) {
+      Alert.alert('Invalid Stock', 'Please enter the stock as a number, for example 25 or 2.5. It cannot be negative.');
+      return false;
+    }
+
+    if (price === 0) {
+      const saveFree = await ask(
+        'Price Is 0',
+        'This product will be saved with a price of ₹0. Is that right?',
+        'Change price',
+        'Save with ₹0'
       );
-      if (duplicateName) {
-        Alert.alert('Duplicate Product', `A product with the name "${name}" already exists. Please use a different name.`);
-        return;
+      if (!saveFree) {
+        return false;
       }
     }
 
-    const product = {
-      id: isEditing ? editingProduct.id : Date.now().toString(),
-      name: name.trim(),
-      hsnCode,
+    // Warn about a duplicate product name (skip if editing and name hasn't changed)
+    let existingProducts: Product[];
+    try {
+      existingProducts = await StorageService.getProducts();
+    } catch (error) {
+      console.error('Error reading products before save:', error);
+      Alert.alert('Error', 'The product list could not be read from this phone, so nothing was saved. Please try again.');
+      return false;
+    }
+
+    const nameChanged = !isEditing || !sameName(trimmedName, editingProduct.name);
+    if (nameChanged) {
+      const duplicateName = existingProducts.some(
+        p => p && (!isEditing || p.id !== editingProduct.id) && sameName(p.name, trimmedName)
+      );
+      if (duplicateName) {
+        const saveAnyway = await ask(
+          'Duplicate Product',
+          'A product with this name already exists. Save anyway?',
+          'Cancel',
+          'Save anyway'
+        );
+        if (!saveAnyway) {
+          return false;
+        }
+      }
+    }
+
+    if (stockText === '') {
+      const saveWithoutStock = await ask(
+        'No Stock Entered',
+        'This item will be saved with 0 in stock. It cannot be put on an invoice until stock is added.',
+        'Enter stock',
+        'Save with 0'
+      );
+      if (!saveWithoutStock) {
+        return false;
+      }
+    }
+
+    // An edited product keeps its id. A new one gets the time plus a random part
+    // (two saves in the same millisecond cannot clash), re-drawn if somehow already in use.
+    const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let id: string = isEditing ? editingProduct.id : newId();
+    if (!isEditing) {
+      while (existingProducts.some(p => p && p.id === id)) {
+        id = newId();
+      }
+    }
+
+    const product: Product = {
+      id,
+      name: trimmedName,
+      hsnCode: trimmedHsn,
       basePrice: price,
       gstRate,
       unit,
-      stock: stock ? parseInt(stock, 10) : 0,
+      stock: stockValue,
     };
 
     try {
@@ -121,8 +202,11 @@ const AddProductScreen = ({ navigation, route }: any) => {
         Alert.alert('Success', 'Product added successfully');
       }
       navigation.goBack();
+      return true;
     } catch (error) {
+      console.error('Error saving product:', error);
       Alert.alert('Error', `Failed to ${isEditing ? 'update' : 'save'} product`);
+      return false;
     }
   };
 
@@ -194,17 +278,17 @@ const AddProductScreen = ({ navigation, route }: any) => {
             ))}
           </View>
 
-          <Text style={styles.label}>Initial Stock (Optional)</Text>
+          <Text style={styles.label}>{isEditing ? 'Stock' : 'Opening Stock'}</Text>
           <TextInput
             style={styles.input}
             value={stock}
             onChangeText={handleStockChange}
-            placeholder="Enter initial stock quantity"
+            placeholder="Enter stock quantity"
             placeholderTextColor={theme.text.light}
-            keyboardType="number-pad"
+            keyboardType="decimal-pad"
           />
           <Text style={styles.hintText}>
-            Leave empty to start with 0 stock (you can update stock later)
+            An item with 0 in stock cannot be put on an invoice until stock is added
           </Text>
 
           <TouchableOpacity style={styles.saveButton} onPress={handleSave}>
