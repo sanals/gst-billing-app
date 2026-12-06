@@ -143,6 +143,11 @@ export default function HomeScreen({ navigation }: HomeScreenProps) {
               title="Receipts"
               onPress={() => navigation.navigate('SavedReceipts')}
             />
+            <MenuButton
+              icon="📊"
+              title="Stock"
+              onPress={() => navigation.navigate('StockList')}
+            />
           </View>
         </View>
 

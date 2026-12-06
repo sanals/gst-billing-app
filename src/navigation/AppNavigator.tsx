@@ -16,6 +16,7 @@ import SavedInvoicesScreen from '../screens/SavedInvoicesScreen';
 import SavedReceiptsScreen from '../screens/SavedReceiptsScreen';
 import OutletsScreen from '../screens/OutletsScreen';
 import AddOutletScreen from '../screens/AddOutletScreen';
+import StockListScreen from '../screens/StockListScreen';
 
 export type RootStackParamList = {
   Home: undefined;
@@ -31,6 +32,7 @@ export type RootStackParamList = {
   SavedReceipts: undefined;
   Outlets: undefined;
   AddOutlet: { outlet?: any };
+  StockList: undefined;
 };
 
 const Stack = createStackNavigator<RootStackParamList>();
@@ -116,6 +118,11 @@ export default function AppNavigator() {
           name="AddOutlet"
           component={AddOutletScreen}
           options={{ title: 'Add Outlet' }}
+        />
+        <Stack.Screen
+          name="StockList"
+          component={StockListScreen}
+          options={{ title: 'Stock List' }}
         />
       </Stack.Navigator>
     </NavigationContainer>
