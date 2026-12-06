@@ -23,7 +23,7 @@ module.exports = {
   expo: {
     name: "GST Billing App",
     slug: "gst_billing",
-    version: "1.1.0",
+    version: "1.1.1",
     orientation: "portrait",
     icon: "./assets/icon.png",
     userInterfaceStyle: "light",
@@ -42,7 +42,7 @@ module.exports = {
     },
     android: {
       package: "com.gstbilling.app",
-      versionCode: 2,
+      versionCode: 3,
       permissions: [
         "READ_EXTERNAL_STORAGE",
         "WRITE_EXTERNAL_STORAGE"

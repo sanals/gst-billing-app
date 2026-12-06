@@ -14,8 +14,15 @@ function imageToBase64(imagePath) {
   }
 }
 
+// The invoice PDF uses the smaller copies in assets/invoice/ (made by
+// scripts/shrink-invoice-images.py) when they exist, else the originals.
+const invoiceCopy = (name) => path.join(__dirname, '../assets/invoice', name);
+
 // Try to load logo (try logo.png first, then logo_fixed.png, then logo.jpg)
-let logoPath = path.join(__dirname, '../assets/logo.png');
+let logoPath = invoiceCopy('logo.png');
+if (!fs.existsSync(logoPath)) {
+  logoPath = path.join(__dirname, '../assets/logo.png');
+}
 if (!fs.existsSync(logoPath)) {
   logoPath = path.join(__dirname, '../assets/logo_fixed.png');
 }
@@ -24,13 +31,19 @@ if (!fs.existsSync(logoPath)) {
 }
 
 // Try to load QR code (try qrcode.png first, then qrcode.jpg)
-let qrPath = path.join(__dirname, '../assets/qrcode.png');
+let qrPath = invoiceCopy('qrcode.png');
+if (!fs.existsSync(qrPath)) {
+  qrPath = path.join(__dirname, '../assets/qrcode.png');
+}
 if (!fs.existsSync(qrPath)) {
   qrPath = path.join(__dirname, '../assets/qrcode.jpg');
 }
 
 // Try to load seal (try seal.png first, then seal.jpg)
-let sealPath = path.join(__dirname, '../assets/seal.png');
+let sealPath = invoiceCopy('seal.png');
+if (!fs.existsSync(sealPath)) {
+  sealPath = path.join(__dirname, '../assets/seal.png');
+}
 if (!fs.existsSync(sealPath)) {
   sealPath = path.join(__dirname, '../assets/seal.jpg');
 }
@@ -39,9 +52,11 @@ const logoBase64 = imageToBase64(logoPath);
 const qrBase64 = imageToBase64(qrPath);
 const sealBase64 = imageToBase64(sealPath);
 
+const rel = (p) => path.relative(path.join(__dirname, '..'), p).split(path.sep).join('/');
+
 // Generate the TypeScript file
 const tsContent = `// Auto-generated file - do not edit manually
-// Generated from assets/logo.png, assets/qrcode.png, and assets/seal.png
+// Generated from ${rel(logoPath)}, ${rel(qrPath)} and ${rel(sealPath)}
 // To regenerate, run: node scripts/convert-images.js
 
 export const LOGO_BASE64 = ${logoBase64 ? `'${logoBase64}'` : `''`};
